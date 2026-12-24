@@ -9,6 +9,7 @@ Blood's compiler, written in Blood. To change it, follow the [compiler workflow]
 | Front end (lex, parse, AST, ingest, resolve) | `syntax/`, `ingest/`, `resolve/`, `rewrite/` |
 | Types, derives & compile-time eval | `check/`, `derive/`, `eval/`, `comptime/` |
 | Ownership, CFG & BIR verification | `cfg/`, `own/`, `prove/`, `bir/`, `ir/` |
+| Contract proofs with an outside solver (`blood prove`) | `smt/` |
 | Code generation, linking & backends | `codegen/`, `emit/`, `llvm/`, `asm/`, `link/`, `dev/`, `dev_arm64/`, `dev_x64/` |
 | Store, query engine & serialization | `store_v2/`, `query/`, `codec/` |
 | Driver, diagnostics, lint & tooling | `drive/`, `drive_core/`, `diag/`, `print/`, `lint/`, `find/`, `lsp/`, `runner/` |

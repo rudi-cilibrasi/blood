@@ -1338,6 +1338,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--in" { return ["rewrite", "--pass", "namespace-semicolon", "--in", "src"] }
         return ["rewrite", "--pass", "namespace-semicolon", flag.clone()]
     }
+    if verb == "prove" && flag == "--solver" { return ["prove", "--solver", "z3", "app.main"] }
     if verb == "bench" {
         if flag == "-k" { return ["bench", "-k", "sum"] }
         if flag == "--samples" || flag == "--warmup-ms" || flag == "--min-ms" { return ["bench", flag.clone(), "3"] }

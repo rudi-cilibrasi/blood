@@ -1,0 +1,137 @@
+/// The solver script for an [[Encoding]], and the verdicts read back from the solver's answer.
+namespace blood.smt;
+
+/// Milliseconds the solver may spend on one question.
+pub const SOLVER_TIMEOUT_MS: u64 = 5000
+
+@derive(Eq)
+pub enum Verdict {
+    /// No input reaches the violation.
+    Proved
+    /// No input reaches the check at all, so the proof says nothing. Usually a contradictory
+    /// `requires`, or dead code.
+    Unreachable
+    /// The solver found an input that breaks the contract, as `name = value` pairs.
+    Refuted { inputs: Vec<(str, str)> }
+    Unknown { why: str }
+}
+
+/// The inputs worth printing for `g`.
+priv fn shown(enc: Encoding, g: Goal) -> Vec<Input> {
+    [enc.inputs[i].clone() for i in 0..g.known if !enc.inputs[i].vague]
+}
+
+/// A script that answers, for each goal that can be asked, whether a violation is reachable, with
+/// the input that reaches it, and then whether the check is reachable.
+pub fn script(enc: Encoding) -> str {
+    let out = "(set-option :produce-models true)\n(set-option :timeout $SOLVER_TIMEOUT_MS)\n(set-logic QF_BV)\n"
+    out.push(enc.text)
+    for i in 0..enc.goals.len() {
+        let g = enc.goals[i]
+        if g.blocked is .Some(_) { continue }
+        out.push("(echo \"@bad $i\")\n(push 1)\n(assert ${g.bad})\n(check-sat)\n")
+        let ask = ""
+        for v in shown(enc, g) { ask.push(" ${v.sym}") }
+        if ask != "" { out.push("(get-value ($ask))\n") }
+        out.push("(pop 1)\n(echo \"@reach $i\")\n(push 1)\n(assert ${g.reach})\n(check-sat)\n(pop 1)\n")
+    }
+    out.push("(echo \"@end\")\n")
+    out
+}
+
+/// The unsigned value of `#x..`, `#b..`, `true` or `false`.
+priv fn literal(s: str) -> Option<u64> {
+    if s == "true" { return .Some(1) }
+    if s == "false" { return .Some(0) }
+    if s.len() < 3 || s.len() > 66 { return .None }
+    let base: u64 = if s.starts_with("#x") { 16 } else if s.starts_with("#b") { 2 } else { return .None }
+    if base == 16 && s.len() > 18 { return .None }
+    let n: u64 = 0
+    for i in 2..s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { return .None }
+        if d >= base { return .None }
+        n = n.wrapping_mul(base) + d
+    }
+    .Some(n)
+}
+
+priv fn show_value(v: Input, n: u64) -> str {
+    if v.bits == 0 { return if n == 1 { "true" } else { "false" } }
+    if n < v.names.len() { return v.names[n].clone() }
+    if v.signed && v.bits < 64 && n >= (1u64 << (v.bits - 1)) { return "-${(1u64 << v.bits) - n}" }
+    if v.signed && v.bits == 64 { return "${n.to_i64()}" }
+    "$n"
+}
+
+/// The values a `get-value` answer gives, in the order of `inputs`. `None` when one is missing.
+priv fn model(inputs: Vec<Input>, text: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    // Payloads of the variants an enum input does not hold.
+    let absent: Vec<str> = []
+    for v in inputs {
+        let mark = "(${v.sym} "
+        let at = (try std.text.find(text, mark)).ok() ?? return .None
+        let start = at + mark.len()
+        let end = start
+        while end < text.len() && text.byte(end) != ')' { end += 1 }
+        let n = literal(text[start..end]) ?? return .None
+        if n < v.names.len() {
+            let owner = v.key[0..v.key.len() - TAG_SUFFIX.len()]
+            for k in 0..v.names.len() { if k != n { absent.push("$owner.${v.names[k]}.") } }
+        }
+        out.push((v.key.clone(), show_value(v, n)))
+    }
+    out = [kv.clone() for kv in out if !(for a in absent { if kv.0.starts_with(a) { break true } } else { false })]
+    .Some(out)
+}
+
+/// The lines the solver printed after the line `mark`, up to the next marker.
+priv fn section(answer: str, mark: str) -> Option<str> {
+    let inside = false
+    let out = ""
+    for line in answer.lines() {
+        let l = line.trim()
+        if l.starts_with("@") {
+            if inside { return .Some(out) }
+            inside = l == mark
+        } else if inside { out.push(l); out.push("\n") }
+    }
+    .None
+}
+
+priv fn first_line(s: str) -> str {
+    for l in s.lines() { return l.clone() }
+    ""
+}
+
+/// The verdict on every goal. Any solver error outside the one expected complaint (asking for a
+/// model that does not exist) voids the whole answer, so a malformed script never proves anything.
+pub fn verdicts(enc: Encoding, answer: str) -> Vec<Verdict> {
+    let broken: Option<str> = .None
+    for line in answer.lines() {
+        if line.contains("(error") && !line.contains("model is not available") && broken is .None { broken = .Some(line.trim()) }
+    }
+    let out: Vec<Verdict> = []
+    for i in 0..enc.goals.len() {
+        let g = enc.goals[i]
+        if g.blocked is .Some(why) { out.push(.Unknown { why: why.clone() }); continue }
+        if broken is .Some(why) { out.push(.Unknown { why: "the solver refused the question: $why" }); continue }
+        let .Some(bad) = section(answer, "@bad $i") else { out.push(.Unknown { why: "the solver stopped before answering" }); continue }
+        let .Some(reach) = section(answer, "@reach $i") else { out.push(.Unknown { why: "the solver stopped before answering" }); continue }
+        out.push(match first_line(bad) {
+            "unsat" => if first_line(reach) == "unsat" { Verdict.Unreachable } else { .Proved }
+            "sat" => {
+                if g.inexact is .Some(why) { .Unknown { why: "it depends on ${why}" } }
+                else {
+                    match model(shown(enc, g), bad) {
+                        .Some(inputs) => .Refuted { inputs }
+                        .None => .Unknown { why: "the solver found an input but did not print it" }
+                    }
+                }
+            }
+            _ => .Unknown { why: "the solver gave up after ${SOLVER_TIMEOUT_MS / 1000}s" }
+        })
+    }
+    out
+}

@@ -41,6 +41,8 @@ pub enum ProfileMode {
     Asm { mca: bool = false, diff_asm: Option<str> = Option.None },
     /// Pure-BIR proof-site inspection (`--prove`), optionally weighted by `--profdata PATH`.
     Prove { targets: Vec<str> = [], profdata: Option<str> = Option.None },
+    /// `blood prove`: contract clauses of `targets` put to an external solver.
+    Contracts { targets: Vec<str>, options: ContractOptions },
     /// Timed execution plus CPU sampling (`--sample`, `--lines`, or `--callers SUBSTR`).
     Sample { lines: bool = false, callers: Option<str> = Option.None, sampler: Option<str> = Option.None, folded: Option<str> = Option.None },
     /// Record one run under `samply` (`--samply`).
@@ -648,6 +650,7 @@ pub fn profile_prove_targets(req: ProfileRequest) -> Vec<str> {
     if req.mode is ProfileMode.Prove { targets, .. } && targets.len() > 0u64 {
         return targets.clone()
     }
+    if req.mode is ProfileMode.Contracts { targets, .. } { return targets.clone() }
     if req.entry != "" { [req.entry.clone()] } else { [] }
 }
 

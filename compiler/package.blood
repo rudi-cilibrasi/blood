@@ -20,6 +20,7 @@ Package {
         Batch { name: "derive-ir", marks: [.Test, .Leaf], include: ["compiler/derive/ir_tests.blood"] }
         Batch { name: "intrinsics", include: ["compiler/ir/intrinsics.blood"] }
         Batch { name: "prove-bir", include: ["compiler/prove/*.blood"], exclude: ["compiler/prove/*_tests.blood"] }
+        Batch { name: "smt", include: ["compiler/smt/*.blood"], exclude: ["compiler/smt/*_tests.blood"] }
         Batch { name: "cfg", include: ["compiler/cfg/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "own", include: ["compiler/own/*.blood"], exclude: ["compiler/own/*_tests.blood", "compiler/own/*_spec.blood"] }
         Batch { name: "foreign", include: ["compiler/check/foreign*.blood"], exclude: ["compiler/*_tests.blood"] }

@@ -1,0 +1,345 @@
+/// `blood prove`: which `requires` and `ensures` clauses hold for every input. Shares target
+/// resolution and body decoding with `blood profile --prove`, encodes each body with `blood.smt`
+/// and asks an external solver. Nothing the compiler builds depends on the answer.
+namespace blood.drive;
+
+/// How `blood prove` runs, apart from its targets.
+pub struct ContractOptions {
+    /// The solver to run: an SMT-LIB 2 program that takes a script path, such as `z3`.
+    solver: str = "z3"
+    /// List the clauses and run no solver.
+    list: bool = false
+}
+
+/// One part of an input, such as `cents` or `xs.len()`, and its value.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContractInput { name: str, value: str }
+
+/// One contract clause at one place, and what is known about it.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContractGoal {
+    file: str
+    line: u64
+    col: u64
+    located: bool
+    /// `requires` or `ensures`.
+    clause: str
+    /// The called function, for a `requires`; empty for the function's own `ensures`.
+    callee: str = ""
+    /// Where the callee declares the clause, as `file:line:col`.
+    declared: str = ""
+    /// `proved`, `refuted`, `unreachable`, `unknown` or `unchecked`.
+    verdict: str
+    /// Why the verdict is `unknown`, or how a clause itself fails.
+    note: str = ""
+    /// An input that breaks the contract.
+    inputs: Vec<ContractInput> = []
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal> }
+
+/// `blood prove`'s answer. `skipped` counts functions with no closed body: generic, intrinsic, or
+/// needing services nobody provides.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContractReport {
+    schema_version: u64 = 1
+    ok: bool
+    targets: Vec<str>
+    proved: u64 = 0
+    refuted: u64 = 0
+    unreachable: u64 = 0
+    unknown: u64 = 0
+    unchecked: u64 = 0
+    skipped: u64 = 0
+    defs: Vec<ContractDef> = []
+}
+
+/// Whether `ty`, read from signature row `row`, holds a refined type anywhere. Anything that can't
+/// be resolved counts, so a rule is never silently dropped.
+priv fn contract_refined(sigs: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId, mut seen: Set<u32>) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { return true }
+    match types.nodes[i] {
+        .View { elem } | .Mut { elem } | .Slice { elem } | .Array { elem, .. } | .Buf { elem } => contract_refined(sigs, row, types, elem, mut seen)
+        .Tuple { items } => { for t in items { if contract_refined(sigs, row, types, t, mut seen) { return true } }; false }
+        .Named { slot, args } => {
+            for t in args { if contract_refined(sigs, row, types, t, mut seen) { return true } }
+            let .Some(next) = blood.row_from(sigs, row, slot) else { return true }
+            if !seen.insert(next) { return false }
+            let sig = sigs.sig_view(next.to_u64())
+            match sig.node {
+                .Refined => true
+                .Struct { fields, .. } => { for f in fields { if contract_refined(sigs, next, sig.types, f.ty, mut seen) { return true } }; false }
+                .Enum { variants, .. } => {
+                    for v in variants { for f in v.fields { if contract_refined(sigs, next, sig.types, f.ty, mut seen) { return true } } }
+                    false
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// What parameter type `ty` promises: the exact range of a refined integer, or that some part of
+/// the value has a rule the solver is not told.
+priv fn contract_rule(sigs: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> blood.smt.ParamRule {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() { return .Vague }
+    if types.nodes[i] is .View { elem } { return contract_rule(sigs, row, types, elem) }
+    if types.nodes[i] is .Named { slot, .. } && blood.row_from(sigs, row, slot) is .Some(next) {
+        let sig = sigs.sig_view(next.to_u64())
+        if sig.node is .Refined { base, law, .. } {
+            let bi = blood.Ordinal.index(base)
+            if bi >= sig.types.nodes.len() { return .Vague }
+            let .Int { signed, bits } = sig.types.nodes[bi] else { return .Vague }
+            let top: u64 = 1u64 << 63
+            let mask: u64 = if bits == 64 { std.u64.MAX } else { (1u64 << bits.to_u64()) - 1 }
+            // Signed spans are stored in the ordered rank `bits ^ (1 << 63)`.
+            let lo: u64 = if signed { top - (1u64 << (bits.to_u64() - 1)) } else { 0 }
+            let hi: u64 = if signed { top + ((1u64 << (bits.to_u64() - 1)) - 1) } else { mask }
+            let exact = true
+            for c in law.clauses {
+                match c {
+                    .InSpan { lo: l, hi: h } => { if l > lo { lo = l }; if h < hi { hi = h } }
+                    .Unread => exact = false
+                }
+            }
+            return if signed { .Span { lo: (lo ^ top) & mask, hi: (hi ^ top) & mask, exact } } else { .Span { lo, hi, exact } }
+        }
+    }
+    let seen: Set<u32> = []
+    if contract_refined(sigs, row, types, ty, mut seen) { .Vague } else { .Any }
+}
+
+priv fn contract_rules(prog: blood.query.ClosedBundle, content: blood.Hash, count: u64) -> Vec<blood.smt.ParamRule> {
+    if prog.def_rows.lookup(content) is .Some(row) && row.to_u64() < prog.sigs.sig_count() {
+        let sig = prog.sigs.sig_view(row.to_u64())
+        if sig.node is .Fn { params, .. } && params.len() == count {
+            return [contract_rule(prog.sigs, row, sig.types, p.ty) for p in params]
+        }
+    }
+    [blood.smt.ParamRule.Vague for _ in 0..count]
+}
+
+/// Bodies decoded so far, shared by every function proved in one run. A unit's hash covers its
+/// content and everything it calls, so the same hash is the same body in every bundle.
+priv struct ContractBodies {
+    program: blood.smt.Program = blood.smt.Program { procs: [] }
+    index: Map<blood.Hash, u64> = Map.new()
+    names: Vec<Option<blood_core.DefName>> = []
+    /// Whether the entry's `callees` are filled in.
+    linked: Vec<bool> = []
+}
+
+/// The index of unit `ui`'s body, decoding it on first use.
+priv fn contract_body(mut bodies: ContractBodies, prog: blood.query.ClosedBundle, ui: u64, unit_names: Map<blood.link.UnitId, blood_core.DefName>) -> u64 {
+    let cu = prog.units[ui]
+    if bodies.index.lookup(cu.unit.id) is .Some(at) { return at }
+    let at = bodies.program.procs.len()
+    let dn = unit_names.get_cloned(cu.id)
+    let name = if dn is .Some(n) { blood.declared_join(n.ns, n.label) } else { "a generated function" }
+    let nominals: Map<u32, blood.smt.Nominal> = Map.new()
+    for ri in 0..cu.unit.refs.len() {
+        if cu.unit.refs[ri] is .Some(h) {
+            match prog.nominals.get_view(blood.link.layout_id_content(h)) {
+                .Some(.Struct { fields, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { fields: [f.name.clone() for f in fields] })
+                .Some(.Enum { variants, .. }) => nominals.insert(ri.to_u32(), blood.smt.Nominal { variants: [v.name.clone() for v in variants] })
+                .None => ()
+            }
+        }
+    }
+    // `blood.smt` treats a body without blocks as unknown code.
+    let f = try { blood.link.decode_unit_body(cu.unit)? } catch {
+        blood.Unsupported { .. } => contract_missing_body()
+        std.Malformed { .. } => contract_missing_body()
+    }
+    bodies.program.procs.push(blood.smt.Proc { name, f, types: cu.unit.unit.types.clone(), refs: cu.unit.refs.clone(), callees: [], nominals })
+    bodies.index.insert(cu.unit.id, at)
+    bodies.names.push(dn)
+    bodies.linked.push(false)
+    at
+}
+
+/// Decodes what body `at` calls directly and points its calls there.
+priv fn contract_link(mut bodies: ContractBodies, prog: blood.query.ClosedBundle, at: u64, unit_names: Map<blood.link.UnitId, blood_core.DefName>) {
+    if bodies.linked[at] { return }
+    let refs = bodies.program.procs[at].refs.clone()
+    let callees: Vec<Option<u64>> = []
+    for r in refs {
+        let target: Option<u64> = .None
+        if r is .Some(h) && prog.unit_by_hash.lookup(h) is .Some(ui) { target = .Some(contract_body(mut bodies, prog, ui, unit_names)) }
+        callees.push(target)
+    }
+    bodies.program.procs[at].callees = move callees
+    bodies.linked[at] = true
+}
+
+/// Decodes everything body `root` can reach. Returns false, having decoded only its direct calls,
+/// when `root` has no `ensures` and calls nothing with a `requires`.
+priv fn contract_reach(mut bodies: ContractBodies, prog: blood.query.ClosedBundle, root: u64, unit_names: Map<blood.link.UnitId, blood_core.DefName>) -> bool {
+    contract_link(mut bodies, prog, root, unit_names)
+    let relevant = blood.smt.has_ensures(bodies.program.procs[root].f)
+    for c in bodies.program.procs[root].callees {
+        if c is .Some(t) && blood.smt.has_requires(bodies.program.procs[t].f) { relevant = true }
+    }
+    if !relevant { return false }
+    for k in prog.consts { if k.slice.static_scalar is .Some(n) { bodies.program.scalars.insert(k.baked.def, n) } }
+    let seen: Set<u64> = []
+    let work: Vec<u64> = [root]
+    while (try work.pop()).ok() is .Some(at) {
+        if !seen.insert(at) { continue }
+        contract_link(mut bodies, prog, at, unit_names)
+        for c in bodies.program.procs[at].callees { if c is .Some(t) { work.push(t) } }
+    }
+    true
+}
+
+priv fn contract_missing_body() -> compiler.BirFunction {
+    compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None, params: [], return_type: 0, slots: [],
+        reg_types: [], blocks: [], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+}
+
+/// Runs `solver` once per script, several at a time, and returns what each run printed.
+priv fn contract_solve(solver: str, dir: str, scripts: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0..scripts.len() {
+        let path = blood.drive_core.path_join_sep(dir, "goals$i.smt2")
+        try { std.sys.Fs.write(path, std.bytes.of_str(scripts[i]))? } catch { std.sys.IoError { .. } => return .Err("cannot write `$path`") }
+        // `argv_command` would drop the answer: it sends stdout nowhere.
+        let cmd = std.sys.command(solver)
+        std.sys.arg(mut cmd, path)
+        cmds.push(move cmd)
+    }
+    let outs = try { std.sys.run_batch(cmds, blood.drive_core.query_jobs())? } catch {
+        std.sys.IoError { kind, .. } => return .Err(if kind is .NotFound { "solver `$solver` not found: install Z3, name another with --solver, or use --list" } else { "cannot run solver `$solver`" })
+    }
+    .Ok([o.stdout.clone() for o in outs])
+}
+
+/// A function with contracts to prove, encoded and waiting for the solver.
+priv struct ContractJob { name: str, def: blood_core.DefName, enc: blood.smt.Encoding }
+
+/// Encodes the function in unit `ui`, or `None` when it has no contract to prove.
+priv fn contract_job(
+    mut bodies: ContractBodies,
+    prog: blood.query.ClosedBundle,
+    ui: u64,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    name: str,
+    def: blood_core.DefName,
+    ctx: Option<blood.diag.StoreSpanContext>,
+) -> Option<ContractJob> {
+    let at = contract_body(mut bodies, prog, ui, unit_names)
+    if !contract_reach(mut bodies, prog, at, unit_names) { return .None }
+    let rules = contract_rules(prog, prog.units[ui].content, bodies.program.procs[at].f.params.len())
+    let params: Vec<blood.smt.Param> = []
+    for i in 0..rules.len() {
+        let label = if ctx is .Some(c) && i < c.pres.locals.len() { c.pres.locals[i].clone() } else { "argument ${i + 1}" }
+        params.push(blood.smt.Param { name: label, rule: rules[i] })
+    }
+    let enc = blood.smt.encode(bodies.program, at, params)
+    if enc.goals.len() == 0 { return .None }
+    .Some(ContractJob { name: name.clone(), def: def.clone(), enc })
+}
+
+priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answer: Option<str>, sites: ImportSites) -> ContractDef {
+    let file = prof_k2_site_path(sites, job.def)
+    let ctx = sites.context(job.def)
+    let answers: Option<Vec<blood.smt.Verdict>> = if answer is .Some(text) { .Some(blood.smt.verdicts(job.enc, text)) } else { .None }
+    let out: Vec<ContractGoal> = []
+    for i in 0..job.enc.goals.len() {
+        let g = job.enc.goals[i]
+        let (path, line, col, located) = prove_site_loc(file, g.site, ctx)
+        let (clause, callee, trap): (str, str, bool) = match g.kind {
+            .Ensures => ("ensures", "", false)
+            .Requires { callee } => ("requires", callee.clone(), false)
+            .RequiresTrap { callee } => ("requires", callee.clone(), true)
+        }
+        let goal = ContractGoal { file: path, line, col, located, clause, callee, verdict: "unchecked" }
+        if g.clause is .Some((at, expr)) && bodies.names[at] is .Some(dn) {
+            let (cpath, cline, ccol, found) = prove_site_loc(prof_k2_site_path(sites, dn), expr, sites.context(dn))
+            if found { goal.declared = "$cpath:$cline:$ccol" }
+        }
+        if answers is .Some(vs) {
+            match vs[i] {
+                .Proved => goal.verdict = "proved"
+                .Unreachable => goal.verdict = "unreachable"
+                .Refuted { inputs } => { goal.verdict = "refuted"; goal.inputs = [ContractInput { name: kv.0.clone(), value: kv.1.clone() } for kv in inputs] }
+                .Unknown { why } => { goal.verdict = "unknown"; goal.note = why.clone() }
+            }
+        }
+        // Checking a clause's own arithmetic is part of checking the clause: worth a line only when
+        // it can fail.
+        if trap {
+            if !(goal.verdict == "refuted" || goal.verdict == "unknown") { continue }
+            goal.note = if goal.note == "" { "evaluating the clause itself traps" } else { "evaluating the clause itself may trap: ${goal.note}" }
+        }
+        out.push(move goal)
+    }
+    ContractDef { name: job.name.clone(), file, goals: move out }
+}
+
+/// Puts every job to the solver and adds the answers to `rep`. Returns why when that fails.
+priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: ImportSites, opts: ContractOptions, mut rep: ContractReport) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let answers: Vec<str> = []
+    if !opts.list && jobs.len() != 0 {
+        let dir = try { blood.drive_core.scratch_work_dir("blood-prove")? } catch {
+            blood.drive_core.IoFailed { path, .. } => return .Some("cannot create a scratch directory under `$path`")
+        }
+        defer { std.os.remove_all(dir) ?? () }
+        match contract_solve(opts.solver, dir, [blood.smt.script(j.enc) for j in jobs]) {
+            .Ok(texts) => answers = texts.clone()
+            .Err(why) => return .Some(why.clone())
+        }
+    }
+    for i in 0..jobs.len() {
+        let d = contract_goals(jobs[i], bodies, if opts.list { .None } else { .Some(answers[i].clone()) }, sites)
+        if d.goals.len() == 0 { continue }
+        contract_tally(mut rep, d)
+        rep.defs.push(move d)
+    }
+    rep.ok = rep.refuted == 0
+    .None
+}
+
+priv fn contract_tally(mut rep: ContractReport, d: ContractDef) {
+    for g in d.goals {
+        match g.verdict {
+            "proved" => rep.proved += 1
+            "refuted" => rep.refuted += 1
+            "unreachable" => rep.unreachable += 1
+            "unknown" => rep.unknown += 1
+            _ => rep.unchecked += 1
+        }
+    }
+}
+
+pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let code: u8 = if rep.ok { 0 } else { 1 }
+    if fmt is .Json { return blood.diag.Rendered.json(rep, code) }
+    let text = ""
+    for d in rep.defs {
+        text.push("${d.name}\n")
+        for g in d.goals {
+            let at = if g.located { "${g.file}:${g.line}:${g.col}" } else { g.file.clone() }
+            let what = if g.callee == "" { "ensures" } else if g.declared == "" { "requires of ${g.callee}" } else { "requires of ${g.callee} (${g.declared})" }
+            text.push("  ${g.verdict.upper()}  $at  $what\n")
+            if g.inputs.len() != 0 { text.push("    when ${std.text.join(["${v.name} = ${v.value}" for v in g.inputs], ", ")}\n") }
+            if g.verdict == "unreachable" { text.push("    no input reaches this check: look for contradictory requires\n") }
+            if g.note != "" { text.push("    ${g.note}\n") }
+        }
+    }
+    if rep.defs.len() != 0 { text.push("\n") }
+    if rep.unchecked != 0 { text.push("${rep.unchecked} contract checks, none tried\n") }
+    else {
+        text.push("${rep.proved} proved, ${rep.refuted} refuted, ${rep.unknown} unknown")
+        if rep.unreachable != 0 { text.push(", ${rep.unreachable} unreachable") }
+        text.push("\n")
+    }
+    if rep.skipped != 0 { text.push("skipped ${rep.skipped} functions with no closed body (generic, intrinsic, or needing services)\n") }
+    .{ text, code }
+}

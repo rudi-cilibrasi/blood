@@ -2080,8 +2080,8 @@ priv fn render_help_doc(version: str, w: u64) -> Vec<StyledLine> {
             ("map", "workspace tree and outline", ""),
             ("show", "source, signature, callers", "--sig --callers"),
             ("guide", "the language and std", "std  list"),
-            ("", "", ""),
-        ], 3u64),
+            ("prove", "contracts, for every input", "--list"),
+        ], 4u64),
         ("manage", [
             ("pkg", "dependencies and authority", "add why lock"),
             ("toolchain", "compiler versions", "install use"),

@@ -614,6 +614,8 @@ priv fn profile_validate_with(req: ProfileRequest, exp: ProfileExplicit, host_os
             }
             Option.None
         }
+        // `blood prove` parses its own flags, so no `profile` flag can reach it.
+        ProfileMode.Contracts { .. } => Option.None
         ProfileMode.Run => profile_validate_run_common(req)
     }
 }

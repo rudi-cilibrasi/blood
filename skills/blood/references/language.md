@@ -183,8 +183,8 @@ traps, `Percent.check(n)` answers an `Option`.
 general static proof system. A failing `requires` traps with `RequiresViolation` blaming the caller
 and its call site, and a failing `ensures` (skipped on `fail`) traps with `EnsuresViolation` blaming
 the callee; trivial unsigned-literal `requires` violations may be rejected statically
-(`contract_violation_static`). These clauses also feed the bounds prover and LLVM optimizer to
-eliminate redundant checks inside the body.
+(`contract_violation_static`). They also help remove redundant checks in the body, and
+`blood prove` asks Z3 if one can fail.
 Tuples are `(a, b)`; read fields with `.0`/`.1` or `match p { (a, b) => .. }`.
 
 ## Control flow

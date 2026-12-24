@@ -412,6 +412,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let proved = 0u64; let checked = 0u64
     let loop_proved = 0u64; let loop_checked = 0u64
     let defs: Vec<ProveDef> = []
+    let contracts: Option<ContractOptions> = if req.mode is ProfileMode.Contracts { options, .. } { .Some(options.clone()) } else { .None }
+    let contract_rep = ContractReport { ok: true, targets: targets.clone(), skipped: skipped_fns }
     let sym_labels = Map.new<str, (str, str)>()
     if fn_set.len() != 0u64 {
         request.parameters.insert(
@@ -455,6 +457,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 def_by_hash.insert(blood.DefSubject.id(blood.DefSubject.Definition { hi: e.id.hi, lo: e.id.lo }), e.name.clone())
             }
         }
+        let jobs: Vec<ContractJob> = []
+        let bodies = ContractBodies {}
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
             let .Some(dn) = name_by_id.get_view(rid) else { continue }
@@ -464,6 +468,14 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let unit_names = prof_k2_unit_names(link)
             if want_labels {
                 prof_k2_collect_prove_labels(prog, unit_names, name_by_id, def_by_hash, sites, fn_set, mut seen_units, mut sym_labels)
+            }
+            if contracts is .Some(_) {
+                let root_unit: Option<u64> = for ui in 0..prog.units.len() {
+                    if unit_names.get_view(prog.units[ui].id) is .Some(un) && un == dn { break .Some(ui) }
+                } else { .None }
+                let .Some(ui) = root_unit else { contract_rep.skipped += 1; continue }
+                if contract_job(mut bodies, prog, ui, unit_names, r.name, dn, sites.context(dn)) is .Some(job) { jobs.push(job.clone()) }
+                continue
             }
             let own = match prof_k2_decode_own_body(prog.units, unit_names, dn, r.name, fmt) {
                 .Ok(body) => body
@@ -490,7 +502,11 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             }
             defs.push(ProveDef { name: r.name.clone(), file, proved: def_proved, checked: def_checked, sites: move sites_out })
         }
+        if contracts is .Some(opts) {
+            if contract_finish(jobs, bodies, sites, opts, mut contract_rep) is .Some(why) { return qv2_b2b_host_fault("prove: $why", fmt) }
+        }
     }
+    if contracts is .Some(_) { return render_contract_report(contract_rep, fmt) }
     let pd_source: Option<str> = Option<str>.None
     let pd_matched: Option<u64> = Option<u64>.None
     let pd_total: Option<u64> = Option<u64>.None

@@ -1,0 +1,53 @@
+/// `blood prove` from the command line to its report. No test here needs a solver.
+namespace blood.drive;
+
+test "prove parses its targets, solver and list switch" {
+    let all = pa(["prove"])?
+    assert all.cmd is Command.Profile { req } && req.mode is .Contracts { targets, options } && targets == ["."] && options.solver == "z3" && !options.list
+    let some = pa(["prove", "--list", "--solver", "/opt/z3", "a.blood", "app.f"])?
+    assert some.cmd is Command.Profile { req } && req.mode is .Contracts { targets, options } && targets == ["a.blood", "app.f"] && options.solver == "/opt/z3" && options.list
+    assert try { let _ = pa(["prove", "--solver", " ", "app.f"])?; false } catch { CliError.BadOperand { arg, .. } => arg == "--solver", _ => ? }
+}
+
+test "the contract report names the clause, the input and the reason" {
+    let at = ContractGoal { file: "a.blood", line: 3, col: 9, located: true, clause: "requires", callee: "app.take", declared: "a.blood:1:40", verdict: "refuted", inputs: [ContractInput { name: "n", value: "7" }, ContractInput { name: "b", value: "2" }] }
+    let own = ContractGoal { file: "a.blood", line: 5, col: 2, located: true, clause: "ensures", verdict: "unknown", note: "it depends on a loop" }
+    let rep = ContractReport { ok: false, targets: ["."], refuted: 1, unknown: 1, defs: [ContractDef { name: "app.f", file: "a.blood", goals: [at, own] }] }
+    let out = render_contract_report(rep, .Compact)
+    assert out.code == 1
+    assert out.text == "app.f\n  REFUTED  a.blood:3:9  requires of app.take (a.blood:1:40)\n    when n = 7, b = 2\n  UNKNOWN  a.blood:5:2  ensures\n    it depends on a loop\n\n0 proved, 1 refuted, 1 unknown\n"
+    assert std.json.decode<ContractReport>(render_contract_report(rep, .Json).text.trim())? == rep
+}
+
+test "prove --list finds each clause once, and a missing solver is an error" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-list")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let saved_env = bp_save_env(["XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        assert staged_std_source("contracts std seed", dir, "namespace std;\npub fn std_helper(x: u64) -> u64 { x + 1u64 }\nnamespace std.rt;\npub fn rt_leaf() {}\npub fn buf_flush() { rt_leaf() }\n") == 0u8
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 97 }, "")?
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\npub fn half(n: u64) -> u64 ensures { r => r <= n } { n / 2 }\npub fn plain(n: u64) -> u64 { n }\n")
+        let runs: [(bool, u8); 2] = [(true, 0), (false, 2)]
+        for (list, code) in runs {
+            let options = ContractOptions { solver: "$dir/no-such-solver", list }
+            let req = ProfileRequest { entry: "app", mode: .Contracts { targets: ["app"], options } }
+            let inv = CliInvocation { db: "$dir/db", branch: "main", format: blood.diag.RenderFormat.Json, frozen: false, cmd: Command.Profile { req: req.clone() } }
+            let lib = staged_open_std("contracts std", mut disk, dir, id)
+            let prof = qv2_test_profile()
+            let out = profile_prove_k2(inv, ws, mut lib, id, req, mut prof)?
+            assert out.code == code
+            if !list { assert out.text.contains("no-such-solver"); continue }
+            let rep = std.json.decode<ContractReport>(out.text.trim())?
+            assert rep.unchecked == 2 && rep.defs.len() == 2
+            assert rep.defs[0].name == "app.careless" && rep.defs[0].goals[0].callee == "app.take" && rep.defs[0].goals[0].line == 3
+            assert rep.defs[1].name == "app.half" && rep.defs[1].goals[0].clause == "ensures"
+        }
+    }
+}

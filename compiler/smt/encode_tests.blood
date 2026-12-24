@@ -1,0 +1,300 @@
+/// The encoder against Blood's own arithmetic, with no solver: each emitted term is evaluated on
+/// concrete inputs and must say exactly what the machine does.
+namespace blood.smt;
+
+/// A value of a term: a truth value, or the low `bits` bits of `n`.
+@derive(Copy)
+priv enum Sv { B { v: bool }, N { n: u64, bits: u64 } }
+
+priv struct Eval { env: Map<str, Sv>, toks: Vec<str>, at: u64 }
+
+priv fn ev_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '(' { out.push("("); i += 1; continue }
+        if c == ')' { out.push(")"); i += 1; continue }
+        if c == ' ' || c == '\n' { i += 1; continue }
+        let start = i
+        while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '\n' && s.byte(i) != '(' && s.byte(i) != ')' { i += 1 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn ev_next(mut e: Eval) -> str { e.at += 1; e.toks[e.at - 1].clone() }
+priv fn ev_num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+priv fn ev_mask(bits: u64) -> u64 { if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1 } }
+priv fn ev_true(v: Sv) -> bool { v is .B { v: true } }
+priv fn ev_bits(v: Sv) -> (u64, u64) { if v is .N { n, bits } { (n, bits) } else { (0, 1) } }
+priv fn ev_signed(n: u64, bits: u64) -> i64 { ((n << (64 - bits)).to_i64()) >> (64 - bits).to_i64() }
+
+/// Reads and evaluates the term at the cursor.
+priv fn ev_term(mut e: Eval) -> Sv {
+    let t = ev_next(mut e)
+    if t == "true" { return .B { v: true } }
+    if t == "false" { return .B { v: false } }
+    if t != "(" { return e.env.lookup(t) ?? .N { n: 0, bits: 0 } }
+    let op = ev_next(mut e)
+    let k: u64 = 0
+    let lo: u64 = 0
+    if op == "_" {
+        let n = ev_next(mut e)
+        let bits = ev_num(ev_next(mut e))
+        let _ = ev_next(mut e)
+        return .N { n: ev_num(n[2..n.len()]), bits }
+    }
+    if op == "(" {
+        let _ = ev_next(mut e)
+        op = ev_next(mut e)
+        k = ev_num(ev_next(mut e))
+        if op == "extract" { lo = ev_num(ev_next(mut e)) }
+        let _ = ev_next(mut e)
+    }
+    let args: Vec<Sv> = []
+    while e.toks[e.at] != ")" { args.push(ev_term(mut e)) }
+    let _ = ev_next(mut e)
+    if op == "ite" { return if ev_true(args[0]) { args[1] } else { args[2] } }
+    if op == "not" { return .B { v: !ev_true(args[0]) } }
+    if op == "and" { return .B { v: ev_true(args[0]) && ev_true(args[1]) } }
+    if op == "or" { return .B { v: ev_true(args[0]) || ev_true(args[1]) } }
+    let (a, bits) = ev_bits(args[0])
+    let mask = ev_mask(bits)
+    if op == "bvnot" { return .N { n: ~a & mask, bits } }
+    if op == "zero_extend" { return .N { n: a, bits: bits + k } }
+    if op == "sign_extend" { return .N { n: ev_signed(a, bits).to_u64() & ev_mask(bits + k), bits: bits + k } }
+    if op == "extract" { return .N { n: (a >> lo) & ev_mask(k - lo + 1), bits: k - lo + 1 } }
+    if op == "=" && args[0] is .B { v: x } { return .B { v: x == ev_true(args[1]) } }
+    let (b, _) = ev_bits(args[1])
+    let (sa, sb) = (ev_signed(a, bits), ev_signed(b, bits))
+    let n: u64 = match op {
+        "=" => return .B { v: a == b }
+        "bvult" => return .B { v: a < b }
+        "bvule" => return .B { v: a <= b }
+        "bvugt" => return .B { v: a > b }
+        "bvuge" => return .B { v: a >= b }
+        "bvslt" => return .B { v: sa < sb }
+        "bvsle" => return .B { v: sa <= sb }
+        "bvsgt" => return .B { v: sa > sb }
+        "bvsge" => return .B { v: sa >= sb }
+        "bvadd" => a.wrapping_add(b)
+        "bvsub" => a.wrapping_sub(b)
+        "bvmul" => a.wrapping_mul(b)
+        "bvand" => a & b
+        "bvor" => a | b
+        "bvxor" => a ^ b
+        "bvshl" => if b >= bits { 0 } else { a << b }
+        "bvlshr" => if b >= bits { 0 } else { a >> b }
+        "bvashr" => (sa >> (if b >= bits { bits - 1 } else { b }).to_i64()).to_u64()
+        // SMT-LIB gives division by zero a value, so the encoder must rule it out itself.
+        "bvudiv" => if b == 0 { mask } else { a / b }
+        "bvurem" => if b == 0 { a } else { a % b }
+        "bvsdiv" => if sb == 0 { if sa < 0 { 1 } else { mask } } else { (sa / sb).to_u64() }
+        "bvsrem" => if sb == 0 { a } else { (sa % sb).to_u64() }
+        _ => { assert op == "a known operator"; 0 }
+    }
+    .N { n: n & mask, bits }
+}
+
+/// Whether term `t` of `enc` holds when its inputs take `vals`, in order.
+priv fn ev_holds(enc: Encoding, vals: Vec<u64>, t: str) -> bool {
+    let e = Eval { env: Map.new(), toks: [], at: 0 }
+    for i in 0..enc.inputs.len() {
+        let v = enc.inputs[i]
+        e.env.insert(v.sym.clone(), if v.bits == 0 { Sv.B { v: vals[i] == 1 } } else { .N { n: vals[i], bits: v.bits } })
+    }
+    for line in enc.text.lines() {
+        if !line.starts_with("(define-fun ") { continue }
+        // (define-fun NAME () SORT TERM)
+        e.toks = ev_tokens(line)
+        let name = e.toks[2].clone()
+        e.at = 5
+        if e.toks[5] == "(" { while e.toks[e.at] != ")" { e.at += 1 } }
+        e.at += 1
+        let v = ev_term(mut e)
+        e.env.insert(name, v)
+    }
+    e.toks = ev_tokens(t)
+    e.at = 0
+    ev_true(ev_term(mut e))
+}
+
+// --- small BIR bodies. Types: 0 unit, 1 bool, 2 u8, 3 i8 ---
+
+priv fn et_types() -> Vec<compiler.BirTypeNode> { [.Unit, .Bool, .Scalar { scalar: .U8 }, .Scalar { scalar: .I8 }] }
+priv fn et_inst(move op: compiler.BirOp) -> compiler.BirInst { compiler.BirInst { origin: .Some(7), op, body_start: 0, body_len: 0 } }
+priv fn et_block(id: u32, ops: Vec<compiler.BirOp>, move term: compiler.BirTerminator) -> compiler.BirBlock {
+    compiler.BirBlock { id, label: "b", insts: [et_inst(op.clone()) for op in ops], term: move term, loop_origin: .None }
+}
+priv fn et_place(root: u32) -> compiler.BirPlace { compiler.BirPlace { root, projections: [] } }
+priv fn et_load(dst: u32, slot: u32) -> compiler.BirOp { .LoadPlace { dst, place: et_place(slot) } }
+priv fn et_store(slot: u32, src: u32) -> compiler.BirOp { .StorePlace { place: et_place(slot), src } }
+priv fn et_bin(dst: u32, ty: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32) -> compiler.BirOp { .Binary { dst, operand_ty: ty, op, lhs, rhs } }
+priv fn et_branch(cond: u32, then_bb: u32, else_bb: u32) -> compiler.BirTerminator { .Branch { cond, then_bb, else_bb, weights: .None } }
+
+/// A function of `params` parameters of type `ty`, in the first slots, plus `locals` more slots.
+priv fn et_fn(params: u64, locals: u64, ty: u32, move regs: Vec<u32>, move blocks: Vec<compiler.BirBlock>) -> compiler.BirFunction {
+    let names = ["x", "y", "z"]
+    compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None
+        params: [compiler.BirParam { name: names[i].clone(), slot: i.to_u32(), ty, convention: .Read } for i in 0..params]
+        return_type: ty
+        slots: [compiler.BirSlot { id: i.to_u32(), name: "s", ty, kind: .Local } for i in 0..params + locals]
+        reg_types: move regs, blocks: move blocks, uses_arena: false, fails: .None, wired: [], needs: [], call_caps: []
+    }
+}
+priv fn et_proc(name: str, move f: compiler.BirFunction, move callees: Vec<Option<u64>>) -> Proc {
+    Proc { name: name.clone(), f, types: et_types(), refs: [], callees }
+}
+priv fn et_params() -> Vec<Param> { [Param { name: "x", rule: .Any }, Param { name: "y", rule: .Any }, Param { name: "z", rule: .Any }] }
+
+/// `fn f(x, y, z) ensures r == z { x op y }`.
+priv fn et_op_fn(ty: u32, op: compiler.BirBinOp) -> Program {
+    let f = et_fn(3, 0, ty, [ty, ty, ty, ty, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_load(2, 2), et_bin(3, ty, op, 0, 1), et_bin(4, ty, .Eq, 3, 2)], et_branch(4, 1, 2))
+        et_block(1, [], .Return { value: 3, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .Some(9) })
+    ])
+    Program { procs: [et_proc("f", f, [])] }
+}
+
+priv const ET_EDGES: [u8; 14] = [0, 1, 2, 3, 7, 8, 9, 100, 127, 128, 129, 200, 254, 255]
+
+/// Compares `op` with `want`, which gives the result's bits, or `None` where the op traps.
+priv fn et_agrees(ty: u32, op: compiler.BirBinOp, want: |u8, u8| -> Option<u8>) -> bool {
+    let enc = encode(et_op_fn(ty, op), 0, et_params())
+    if enc.goals.len() != 1 || enc.goals[0].inexact is .Some(_) { return false }
+    let g = enc.goals[0]
+    for x in ET_EDGES {
+        for y in ET_EDGES {
+            let (hit, miss): (bool, bool) = match want(x, y) {
+                .Some(r) => (ev_holds(enc, [x.to_u64(), y.to_u64(), r.to_u64()], g.bad), !ev_holds(enc, [x.to_u64(), y.to_u64(), (r ^ 1).to_u64()], g.bad))
+                // After a trap no value of `z` may count, neither as a match nor as a violation.
+                .None => (ev_holds(enc, [x.to_u64(), y.to_u64(), 0], g.bad), ev_holds(enc, [x.to_u64(), y.to_u64(), 1], g.reach))
+            }
+            if hit || miss { return false }
+        }
+    }
+    true
+}
+
+test "unsigned arithmetic wraps, traps and divides as the machine does" {
+    assert et_agrees(2, .IntAddChecked, |x, y| (try x.checked_add(y)).ok())
+    assert et_agrees(2, .IntSubChecked, |x, y| (try x.checked_sub(y)).ok())
+    assert et_agrees(2, .IntMulChecked, |x, y| (try x.checked_mul(y)).ok())
+    assert et_agrees(2, .IntAddWrap, |x, y| .Some(x.wrapping_add(y)))
+    assert et_agrees(2, .IntSubWrap, |x, y| .Some(x.wrapping_sub(y)))
+    assert et_agrees(2, .IntMulWrap, |x, y| .Some(x.wrapping_mul(y)))
+    assert et_agrees(2, .IntDivChecked, |x, y| if y == 0 { .None } else { .Some(x / y) })
+    assert et_agrees(2, .IntRemChecked, |x, y| if y == 0 { .None } else { .Some(x % y) })
+    assert et_agrees(2, .ShlChecked, |x, y| if y >= 8 { .None } else { .Some(x << y) })
+    assert et_agrees(2, .ShrChecked, |x, y| if y >= 8 { .None } else { .Some(x >> y) })
+    assert et_agrees(2, .ShlWrap, |x, y| .Some(x << (y & 7)))
+    assert et_agrees(2, .BitXor, |x, y| .Some(x ^ y))
+}
+
+test "signed arithmetic traps on the most negative value too" {
+    assert et_agrees(3, .IntAddChecked, |x, y| et_i8(x.to_i8().to_i64() + y.to_i8().to_i64()))
+    assert et_agrees(3, .IntSubChecked, |x, y| et_i8(x.to_i8().to_i64() - y.to_i8().to_i64()))
+    assert et_agrees(3, .IntMulChecked, |x, y| et_i8(x.to_i8().to_i64() * y.to_i8().to_i64()))
+    assert et_agrees(3, .IntDivChecked, |x, y| if y == 0 { .None } else { et_i8(x.to_i8().to_i64() / y.to_i8().to_i64()) })
+    // `-128 % -1` traps with the division it is part of.
+    assert et_agrees(3, .IntRemChecked, |x, y| if y == 0 || (x == 128 && y == 255) { .None } else { et_i8(x.to_i8().to_i64() % y.to_i8().to_i64()) })
+    assert et_agrees(3, .ShrChecked, |x, y| if y >= 8 { .None } else { et_i8(x.to_i8().to_i64() >> y.to_i64()) })
+}
+
+priv fn et_i8(v: i64) -> Option<u8> { if v < -128 || v > 127 { .None } else { .Some((v & 255).to_u8()) } }
+
+test "both arms of a branch reach the check with their own value" {
+    // s = x; if y < x { s = y }; ensures s <= x
+    let f = et_fn(2, 1, 2, [2, 2, 1, 2, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_store(2, 0), et_bin(2, 2, .Lt, 1, 0)], et_branch(2, 1, 2))
+        et_block(1, [et_store(2, 1)], .Jump { target: 2 })
+        et_block(2, [et_load(3, 2), et_bin(4, 2, .Le, 3, 0)], et_branch(4, 3, 4))
+        et_block(3, [], .Return { value: 3, origin: .None })
+        et_block(4, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    let enc = encode(Program { procs: [et_proc("f", f, [])] }, 0, et_params())
+    assert enc.goals.len() == 1 && enc.goals[0].inexact is .None
+    for x in ET_EDGES { for y in ET_EDGES { assert !ev_holds(enc, [x.to_u64(), y.to_u64()], enc.goals[0].bad) } }
+}
+
+test "a local a loop writes is unknown after it, so the goal is never refuted" {
+    // s = x; while s < y { s = y }; ensures s == x
+    let f = et_fn(2, 1, 2, [2, 2, 2, 1, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_store(2, 0)], .Jump { target: 1 })
+        et_block(1, [et_load(2, 2), et_bin(3, 2, .Lt, 2, 1)], et_branch(3, 2, 3))
+        et_block(2, [et_store(2, 1)], .Jump { target: 1 })
+        et_block(3, [et_bin(4, 2, .Eq, 2, 0)], et_branch(4, 4, 5))
+        et_block(4, [], .Return { value: 2, origin: .None })
+        et_block(5, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    let enc = encode(Program { procs: [et_proc("f", f, [])] }, 0, et_params())
+    assert enc.goals.len() == 1
+    assert enc.goals[0].inexact is .Some(why) && why.contains("loop")
+    assert enc.goals[0].bad != "false"
+}
+
+/// `fn g(x, y) requires y <= x { x - y }`, which calls unit ref 0 at its end when `again`.
+priv fn et_callee(again: bool) -> compiler.BirFunction {
+    let tail: Vec<compiler.BirOp> = [et_bin(3, 2, .IntSubChecked, 0, 1)]
+    if again { tail.push(.Call { dst: 4, callee: 0, args: [.ByValue { reg: 0, convention: .Read }, .ByValue { reg: 1, convention: .Read }] }) }
+    et_fn(2, 0, 2, [2, 2, 1, 2, 2], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), et_bin(2, 2, .Le, 1, 0)], et_branch(2, 1, 2))
+        et_block(1, tail, .Return { value: 3, origin: .None })
+        et_block(2, [], .Trap { kind: .RequiresViolation, origin: .Some(5) })
+    ])
+}
+
+test "a call's requires is the caller's goal, at the call" {
+    let caller = et_fn(2, 0, 2, [2, 2, 2], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), .Call { dst: 2, callee: 0, args: [.ByValue { reg: 0, convention: .Read }, .ByValue { reg: 1, convention: .Read }] }], .Return { value: 2, origin: .None })
+    ])
+    let p = Program { procs: [et_proc("caller", caller, [.Some(1)]), et_proc("g", et_callee(false), [])] }
+    let enc = encode(p, 0, et_params())
+    assert enc.goals.len() == 1
+    let g = enc.goals[0]
+    assert g.kind is .Requires { callee } && callee == "g"
+    assert g.site is .Some(7)
+    assert g.clause is .Some((1, .Some(5)))
+    for x in ET_EDGES { for y in ET_EDGES { assert ev_holds(enc, [x.to_u64(), y.to_u64()], g.bad) == (y > x) } }
+    // The callee itself assumes its own `requires`, so it has nothing to prove.
+    assert encode(p, 1, et_params()).goals.len() == 0
+}
+
+test "a recursive call is not followed, and its requires is blocked, not proved" {
+    let p = Program { procs: [et_proc("g", et_callee(true), [.Some(0)])] }
+    let enc = encode(p, 0, et_params())
+    assert enc.goals.len() == 1
+    assert enc.goals[0].blocked is .Some(why) && why.contains("recursive")
+}
+
+test "code after a call whose body is unreadable is still reachable" {
+    // z = h(); ensures x == y
+    let f = et_fn(2, 0, 2, [2, 2, 2, 1], [
+        et_block(0, [et_load(0, 0), et_load(1, 1), .Call { dst: 2, callee: 0, args: [] }, et_bin(3, 2, .Eq, 0, 1)], et_branch(3, 1, 2))
+        et_block(1, [], .Return { value: 2, origin: .None })
+        et_block(2, [], .Trap { kind: .EnsuresViolation, origin: .None })
+    ])
+    for target in [Option<u64>.Some(1), .None] {
+        let p = Program { procs: [et_proc("f", f.clone(), [target]), et_proc("h", et_fn(0, 0, 2, [], []), [])] }
+        let enc = encode(p, 0, et_params())
+        assert enc.goals.len() == 1
+        assert ev_holds(enc, [1, 2], enc.goals[0].bad) && !ev_holds(enc, [2, 2], enc.goals[0].bad)
+    }
+}
+
+test "two parameters with one name are two inputs" {
+    let twice: Vec<Param> = [Param { name: "_", rule: .Any }, Param { name: "_", rule: .Any }, Param { name: "z", rule: .Any }]
+    let enc = encode(et_op_fn(2, .IntSubWrap), 0, twice)
+    assert enc.inputs.len() == 3
+    assert ev_holds(enc, [9, 4, 0], enc.goals[0].bad)
+}
+
+test "a refined parameter arrives inside its range" {
+    let p = et_op_fn(2, .BitOr)
+    let enc = encode(p, 0, [Param { name: "x", rule: .Span { lo: 3, hi: 9, exact: true } }, Param { name: "y", rule: .Vague }, Param { name: "z", rule: .Any }])
+    assert enc.text.contains("(assert (and (bvule (_ bv3 8) i0) (bvule i0 (_ bv9 8))))")
+    assert enc.goals[0].inexact is .Some(why) && why.contains("`y`")
+}

@@ -1,0 +1,48 @@
+/// Reading a solver's answer: nothing but a clean `unsat` proves a goal.
+namespace blood.smt;
+
+priv fn st_goal(move inexact: Option<str>) -> Goal {
+    Goal { kind: .Ensures, site: .None, known: 2, reach: "true", bad: "t0", inexact }
+}
+priv fn st_enc(move goals: Vec<Goal>) -> Encoding {
+    Encoding {
+        text: "", goals
+        inputs: [
+            Input { key: "x", sym: "i0", bits: 8, signed: true, vague: false }
+            Input { key: "s (variant)", sym: "i1", bits: 32, signed: false, vague: false, names: ["Dot", "Sq"] }
+            Input { key: "s.Dot.0", sym: "i2", bits: 8, signed: false, vague: false }
+        ]
+    }
+}
+priv fn st_one(move inexact: Option<str>, answer: str) -> Verdict { verdicts(st_enc([st_goal(inexact)]), answer)[0].clone() }
+
+test "only a clean unsat proves a goal" {
+    assert st_one(.None, "@bad 0\nunsat\n(error \"line 9: model is not available\")\n@reach 0\nsat\n@end\n") is .Proved
+    assert st_one(.None, "@bad 0\nunsat\n@reach 0\nunsat\n@end\n") is .Unreachable
+    assert st_one(.None, "@bad 0\nunknown\n@reach 0\nsat\n@end\n") is .Unknown
+    assert st_one(.None, "") is .Unknown
+    assert st_one(.None, "@bad 0\nunsat\n") is .Unknown
+    // A script the solver partly rejected proves nothing, whatever it answers afterwards.
+    assert st_one(.None, "(error \"line 4: unknown constant t0\")\n@bad 0\nunsat\n@reach 0\nsat\n@end\n") is .Unknown
+}
+
+test "a counterexample prints source values, and an inexact one is unknown" {
+    let answer = "@bad 0\nsat\n((i0 #xff)\n (i1 #x00000001))\n@reach 0\nsat\n@end\n"
+    assert st_one(.None, answer) == .Refuted { inputs: [("x", "-1"), ("s (variant)", "Sq")] }
+    assert st_one(.Some("a loop"), answer) is .Unknown { why } && why.contains("a loop")
+}
+
+test "a payload of a variant the input does not hold is left out" {
+    let g = st_goal(.None)
+    g.known = 3
+    let v = verdicts(st_enc([g]), "@bad 0\nsat\n((i0 #x02) (i1 #x00000001) (i2 #x05))\n@reach 0\nsat\n@end\n")[0].clone()
+    assert v == .Refuted { inputs: [("x", "2"), ("s (variant)", "Sq")] }
+}
+
+test "a goal the encoder gave up on is never sent" {
+    let g = st_goal(.None)
+    g.blocked = .Some("recursion")
+    let enc = st_enc([g])
+    assert !script(enc).contains("@bad 0")
+    assert verdicts(enc, "@end\n")[0] is .Unknown { why } && why == "recursion"
+}

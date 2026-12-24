@@ -1,0 +1,100 @@
+/// What `blood prove` hands its solver: closed BIR bodies in, contract goals over SMT-LIB terms out.
+/// This is opt-in and outside the compiler's trust base. `compiler/prove` never reads it, no guard
+/// is removed because of it, and every contract still runs.
+namespace blood.smt;
+
+/// One nominal type as the encoder needs it: field names of a struct, variant names of an enum.
+pub struct Nominal { fields: Vec<str> = [], variants: Vec<str> = [] }
+
+/// What a parameter's declared type promises beyond its BIR type, which keeps no refinement.
+@derive(Copy)
+pub enum ParamRule {
+    /// Nothing: every value of the BIR type can arrive.
+    Any
+    /// `lo <= p && p <= hi`, compared as the BIR scalar compares. `exact` is false when the type
+    /// carries another clause the signature cannot say.
+    Span { lo: u64, hi: u64, exact: bool }
+    /// Some part of the value has a refined type, so an input the solver finds may not exist.
+    Vague
+}
+
+/// A parameter of the function being proved, as its source declares it.
+pub struct Param { name: str, rule: ParamRule }
+
+/// A closed function body and the tables its ids index.
+pub struct Proc {
+    name: str
+    f: compiler.BirFunction
+    types: Vec<compiler.BirTypeNode>
+    refs: Vec<Option<blood.Hash>>
+    /// By unit ref: the called body's index in `Program.procs`, or `None` when it is not at hand.
+    callees: Vec<Option<u64>>
+    /// By unit ref: the nominal a `Struct` or `Enum` type node names.
+    nominals: Map<u32, Nominal> = Map.new()
+}
+
+/// `scalars` holds the bits of every `bool` and integer constant, by the hash a unit ref names.
+pub struct Program { procs: Vec<Proc>, scalars: Map<blood.Hash, u64> = Map.new() }
+
+/// A symbolic value. Terms are SMT-LIB text, always a literal or a defined name, so sharing a
+/// value never copies an expression.
+@derive(Eq)
+pub enum Val {
+    Unit
+    Bool { t: str }
+    Int { t: str, bits: u64, signed: bool }
+    /// A slice, text or buffer known only by its length.
+    Seq { len: str }
+    /// A struct or tuple, by field.
+    Rec { fields: Vec<Val> }
+    /// An enum: the live variant's index, and the payload of each variant some path built.
+    Var { tag: str, alts: Vec<Alt> }
+    /// `base` (one value) with some fields replaced.
+    Upd { base: Vec<Val>, sets: Vec<Put> }
+    /// An input read lazily: its parts become solver variables named after `key`.
+    Obj { key: str, vague: bool }
+    /// A value the encoder does not follow. Reading it as a scalar yields a fresh variable that
+    /// marks every goal it reaches as inexact.
+    Lost { why: str }
+}
+
+@derive(Eq)
+pub struct Alt { variant: u32, fields: Vec<Val> }
+
+/// Field `i` of a value, changed from `old` to `now`.
+@derive(Eq)
+pub struct Put { i: u64, old: Val, now: Val }
+
+/// A solver variable that stands for part of the function's input.
+/// `names` are an enum's variants. A `vague` input can't appear in a counterexample.
+pub struct Input { key: str, sym: str, bits: u64, signed: bool, vague: bool, names: Vec<str> = [] }
+
+pub enum GoalKind {
+    /// The function's own `ensures` clause.
+    Ensures
+    /// A `requires` clause of `callee`, at a call in the function.
+    Requires { callee: str }
+    /// Evaluating a `requires` clause of `callee` itself traps, for example by overflowing.
+    RequiresTrap { callee: str }
+}
+
+/// One contract violation to rule out. `bad` holds exactly when an input reaches the violation, and
+/// `reach` when an input reaches the check at all.
+pub struct Goal {
+    kind: GoalKind
+    /// The expression to report: the clause for `Ensures`, the call for the others.
+    site: Option<u32>
+    /// For a callee's `requires`: its index in `Program.procs`, and the clause's expression there.
+    clause: Option<(u64, Option<u32>)> = .None
+    /// How many of `Encoding.inputs` the function had read by this point. Later ones can't matter.
+    known: u64
+    reach: str
+    bad: str
+    /// Why the goal cannot be put to a solver at all.
+    blocked: Option<str> = .None
+    /// Why a satisfying input may not be a real one. An unsatisfiable goal is proved regardless.
+    inexact: Option<str> = .None
+}
+
+/// Everything one function needs from a solver run.
+pub struct Encoding { text: str, inputs: Vec<Input>, goals: Vec<Goal> }
