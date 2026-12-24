@@ -1,0 +1,50 @@
+/// `blood proof --list` from the command line to its report.
+namespace blood.drive;
+
+test "proof parses its targets and needs --list" {
+    assert pa(["proof", "--list"])?.cmd is Command.Profile { req } && req.mode is .Contracts { targets } && targets == ["."]
+    assert pa(["proof", "--list", "a.blood", "app.f"])?.cmd is Command.Profile { req } && req.mode is .Contracts { targets } && targets == ["a.blood", "app.f"]
+    assert try { let _ = pa(["proof", "app.f"])?; false } catch { CliError.MissingOperand { what, .. } => what == "--list", _ => ? }
+}
+
+test "the contract list names the clause, the call and the declaration" {
+    let call = ContractClause { file: "a.blood", line: 3, col: 9, located: true, clause: "requires", callee: "app.take", declared: "a.blood:1:40" }
+    let own = ContractClause { file: "a.blood", line: 5, col: 2, located: true, clause: "ensures" }
+    let rep = ContractReport { targets: ["."], listed: 2, defs: [ContractDef { name: "app.f", file: "a.blood", clauses: [own, call] }] }
+    let out = render_contract_report(rep, .Compact)
+    assert out.code == 0
+    assert out.text == "app.f\n  a.blood:5:2  ensures\n  a.blood:3:9  requires of app.take (a.blood:1:40)\n\n2 contracts checked at run time, not proved\n"
+    assert std.json.decode<ContractReport>(render_contract_report(rep, .Json).text.trim())? == rep
+}
+
+test "proof --list finds each clause once, and refuses an unknown target" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-list")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let saved_env = bp_save_env(["XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        assert staged_std_source("contracts std seed", dir, "namespace std;\npub fn std_helper(x: u64) -> u64 { x + 1u64 }\nnamespace std.rt;\npub fn rt_leaf() {}\npub fn buf_flush() { rt_leaf() }\n") == 0u8
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 97 }, "")?
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\npub fn half(n: u64) -> u64 ensures { r => r <= n } { n / 2 }\npub fn plain(n: u64) -> u64 { n }\n")
+        let runs: [(str, u8); 2] = [("app", 0), ("app.nosuch", 1)]
+        for (target, code) in runs {
+            let req = ProfileRequest { entry: target.clone(), mode: .Contracts { targets: [target.clone()] } }
+            let inv = CliInvocation { db: "$dir/db", branch: "main", format: blood.diag.RenderFormat.Json, frozen: false, cmd: Command.Profile { req: req.clone() } }
+            let lib = staged_open_std("contracts std", mut disk, dir, id)
+            let prof = qv2_test_profile()
+            let out = profile_prove_k2(inv, ws, mut lib, id, req, mut prof)?
+            assert out.code == code
+            if code != 0 { assert out.text.contains("app.nosuch"); continue }
+            let rep = std.json.decode<ContractReport>(out.text.trim())?
+            assert rep.listed == 2 && rep.defs.len() == 2
+            assert rep.defs[0].name == "app.careless" && rep.defs[0].clauses[0].callee == "app.take" && rep.defs[0].clauses[0].line == 3
+            assert rep.defs[1].name == "app.half" && rep.defs[1].clauses[0].clause == "ensures"
+        }
+    }
+}

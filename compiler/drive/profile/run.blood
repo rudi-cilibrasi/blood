@@ -478,7 +478,7 @@ fn exec_profile_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
         }
         .None => Option.None
     }
-    if req.mode is ProfileMode.Prove { .. } {
+    if req.mode is ProfileMode.Prove { .. } | ProfileMode.Contracts { .. } {
         return profile_prove_k2(inv, root, mut lib, identity, req, mut prof)?
     }
     let is_asm = req.mode is ProfileMode.Asm { .. }

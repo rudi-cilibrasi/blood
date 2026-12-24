@@ -318,7 +318,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     }
     let names = match prof_k2_prove_targets(root, observed, program, decls.view_of(), targets.view_of()) {
         .Ok(value) => value
-        .Err(miss) => return prof_k2_error("not_found", "prove: no definition named `$miss`", fmt)
+        .Err(miss) => return if req.mode is ProfileMode.Contracts { .. } { qv2_b2b_refusal("proof", "not_found", "no definition named `$miss`", fmt) } else { prof_k2_error("not_found", "prove: no definition named `$miss`", fmt) }
     }
     let entries = try { qv2_entries(mut owner)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
     let _ = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) {
@@ -412,6 +412,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let proved = 0u64; let checked = 0u64
     let loop_proved = 0u64; let loop_checked = 0u64
     let defs: Vec<ProveDef> = []
+    let listing = req.mode is ProfileMode.Contracts { .. }
+    let contracts = ContractReport { targets: targets.clone(), skipped: skipped_fns }
     let sym_labels = Map.new<str, (str, str)>()
     if fn_set.len() != 0u64 {
         request.parameters.insert(
@@ -465,6 +467,21 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if want_labels {
                 prof_k2_collect_prove_labels(prog, unit_names, name_by_id, def_by_hash, sites, fn_set, mut seen_units, mut sym_labels)
             }
+            if listing {
+                let own_unit: Option<u64> = for ui in 0..prog.units.len() {
+                    if unit_names.get_view(prog.units[ui].id) is .Some(un) && un == dn { break .Some(ui) }
+                } else { .None }
+                let .Some(ui) = own_unit else { contracts.skipped += 1; continue }
+                let clauses = try { contract_clauses(prog, ui, unit_names, dn, sites)? } catch {
+                    blood.Unsupported { .. } => return qv2_b2b_host_fault("proof: unsupported unit body for `${r.name}`", fmt)
+                    std.Malformed { .. } => return qv2_b2b_host_fault("proof: corrupt unit body for `${r.name}`", fmt)
+                }
+                if clauses.len() != 0 {
+                    contracts.listed += clauses.len()
+                    contracts.defs.push(ContractDef { name: r.name.clone(), file: prof_k2_site_path(sites, dn), clauses: move clauses })
+                }
+                continue
+            }
             let own = match prof_k2_decode_own_body(prog.units, unit_names, dn, r.name, fmt) {
                 .Ok(body) => body
                 .Err(rendered) => return rendered
@@ -491,6 +508,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             defs.push(ProveDef { name: r.name.clone(), file, proved: def_proved, checked: def_checked, sites: move sites_out })
         }
     }
+    if listing { return render_contract_report(contracts, fmt) }
     let pd_source: Option<str> = Option<str>.None
     let pd_matched: Option<u64> = Option<u64>.None
     let pd_total: Option<u64> = Option<u64>.None

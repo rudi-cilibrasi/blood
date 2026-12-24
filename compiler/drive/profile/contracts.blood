@@ -1,0 +1,93 @@
+/// `blood proof --list`: every `ensures` clause, and every call that has a `requires` to meet.
+/// `blood check` accepts these without proving them and each is checked at run time, so the list
+/// shows what rests on a runtime check. It shares target resolution with `blood profile --prove`.
+namespace blood.drive;
+
+/// One clause at one place: an `ensures` of the function itself, or a `requires` at a call in it.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContractClause {
+    file: str
+    line: u64
+    col: u64
+    located: bool
+    /// `requires` or `ensures`.
+    clause: str
+    /// The called function, for a `requires`; empty for `ensures`.
+    callee: str = ""
+    /// Where the callee declares the clause, as `file:line:col`; empty when that is not known.
+    declared: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContractDef { name: str, file: str, clauses: Vec<ContractClause> }
+
+/// `skipped` counts functions with no closed body: generic, intrinsic, or needing services.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContractReport { schema_version: u64 = 1, ok: bool = true, targets: Vec<str>, listed: u64 = 0, skipped: u64 = 0, defs: Vec<ContractDef> = [] }
+
+/// The clause expressions behind every `kind` trap in `f`, one per clause.
+priv fn contract_traps(f: compiler.BirFunction, kind: compiler.BirTrapKind) -> Vec<Option<u32>> {
+    let out: Vec<Option<u32>> = []
+    for b in f.blocks { if b.term is .Trap { kind: k, origin } && k == kind { out.push(origin) } }
+    out
+}
+
+/// The clauses of the function in unit `ui`, its own `ensures` first and then its calls' `requires`.
+priv fn contract_clauses(
+    prog: blood.query.ClosedBundle,
+    ui: u64,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    def: blood_core.DefName,
+    sites: ImportSites,
+) -> Vec<ContractClause> fails { blood.Unsupported, std.Malformed } {
+    let cu = prog.units[ui]
+    let f = blood.link.decode_unit_body(cu.unit)?
+    let file = prof_k2_site_path(sites, def)
+    let ctx = sites.context(def)
+    let out: Vec<ContractClause> = []
+    for origin in contract_traps(f, .EnsuresViolation) {
+        let (path, line, col, located) = prove_site_loc(file, origin, ctx)
+        out.push(ContractClause { file: path, line, col, located, clause: "ensures" })
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            let .Call { callee, .. } = inst.op else { continue }
+            if callee.to_u64() >= cu.unit.refs.len() { continue }
+            let .Some(hash) = cu.unit.refs[callee.to_u64()] else { continue }
+            let .Some(ti) = prog.unit_by_hash.lookup(hash) else { continue }
+            let target = prog.units[ti]
+            let wanted = contract_traps(blood.link.decode_unit_body(target.unit)?, .RequiresViolation)
+            if wanted.len() == 0 { continue }
+            let name = unit_names.get_cloned(target.id)
+            let label = if name is .Some(n) { blood.declared_join(n.ns, n.label) } else { "a generated function" }
+            let (path, line, col, located) = prove_site_loc(file, inst.origin, ctx)
+            for origin in wanted {
+                let clause = ContractClause { file: path.clone(), line, col, located, clause: "requires", callee: label.clone() }
+                if name is .Some(n) {
+                    let (dpath, dline, dcol, found) = prove_site_loc(prof_k2_site_path(sites, n), origin, sites.context(n))
+                    if found { clause.declared = "$dpath:$dline:$dcol" }
+                }
+                out.push(move clause)
+            }
+        }
+    }
+    out
+}
+
+pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is .Json { return blood.diag.Rendered.json(rep, 0u8) }
+    let text = ""
+    for d in rep.defs {
+        text.push("${d.name}\n")
+        for c in d.clauses {
+            let at = if c.located { "${c.file}:${c.line}:${c.col}" } else { c.file.clone() }
+            let of = if c.callee == "" { "" } else { " of ${c.callee}" }
+            let declared = if c.declared == "" { "" } else { " (${c.declared})" }
+            text.push("  $at  ${c.clause}$of$declared\n")
+        }
+    }
+    if rep.defs.len() != 0 { text.push("\n") }
+    text.push("${rep.listed} contracts checked at run time, not proved\n")
+    if rep.skipped != 0 { text.push("skipped ${rep.skipped} functions with no closed body (generic, intrinsic, or needing services)\n") }
+    .{ text, code: 0u8 }
+}
