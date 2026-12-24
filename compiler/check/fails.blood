@@ -615,6 +615,47 @@ priv fn fail_variant_hint_for(env: Env, mut s: State, name: str, at: blood.Site)
     }
 }
 
+/// Format a struct-literal suggestion when `fail .Name` matches one or more structs in `row` by
+/// unqualified leaf name. Returns `""` when no struct matches.
+priv fn fail_struct_hint(env: Env, name: str, row: Vec<blood.SlotPath>, at: blood.Site) -> str fails { blood.Unsupported } {
+    let seen: Vec<u64> = []
+    let writable_names: Vec<str> = []
+    let writable: Vec<str> = []
+    let sealed_names: Vec<str> = []
+    for ri in 0..row.len() {
+        let p = row[ri]
+        if p.forwarded || p.slots.len() == 0 { continue }
+        let k = row_of(env, p, at)?
+        let .Struct { fields, repr, .. } = env.sigs.sig_view(k).node else { continue }
+        if repr is .Union { continue }
+        let has_fields = fields.len() != 0
+        let raw = sn_row_name(env.sigs, k)
+        if raw == "" { continue }
+        let ns = call_before_last_dot(raw)
+        let leaf = if ns.len() == 0 { 0 } else { ns.len() + 1 }
+        if raw[leaf..raw.len()] != name { continue }
+        let dup = for qi in seen { if same_effect(env, p, row[qi], at)? { break true } } else { false }
+        if dup { continue }
+        seen.push(ri)
+        let shown = blood.print.escape_path(raw)
+        if agg_build_sealed(env, p, at)? && blood.resolve.privacy_sealed(env.sigs, k.to_u32(), .Build) is .Some {
+            sealed_names.push("`$shown`")
+        } else {
+            let braces = if has_fields { "{ ... }" } else { "{}" }
+            writable_names.push("`$shown`")
+            writable.push("`fail $shown $braces`")
+        }
+    }
+    if writable.len() == 0 {
+        if sealed_names.len() == 0 { return "" }
+        let verb = if sealed_names.len() == 1 { "is a struct" } else { "are structs" }
+        return "${std.text.join(sealed_names, ", ")} $verb and cannot be built directly here; call a constructor or raise an existing value"
+    }
+    let verb = if writable_names.len() == 1 { "is a struct" } else { "are structs" }
+    let base = "${std.text.join(writable_names, ", ")} $verb; write ${std.text.join(writable, " or ")}"
+    if sealed_names.len() == 0 { base } else { "$base (${std.text.join(sealed_names, ", ")} cannot be built directly here)" }
+}
+
 priv fn fail_variant_hint_in(env: Env, mut s: State, name: str, row: Vec<blood.SlotPath>, at: blood.Site) -> Option<blood.TyId> fails { blood.Rejected, blood.Unsupported } {
     let cands: Vec<u64> = []
     for ri in 0..row.len() {
@@ -638,7 +679,9 @@ priv fn fail_variant_hint_in(env: Env, mut s: State, name: str, row: Vec<blood.S
             fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`.$name` has no error type to name: this function forwards its `fails` row, so write the full type, as `MyErr.$name`" }])
         }
     } else {
-        fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`.$name` is not a variant of any type in this function's `fails` row ($names): write the full type, as `Type.$name`, or add the error type that declares it" }])
+        let struct_hint = fail_struct_hint(env, name, row, at)?
+        let advice = if struct_hint != "" { struct_hint } else { "write the full type, as `Type.$name`, or add the error type that declares it" }
+        fail reject(at, .UnsupportedType, [.Word("`.$name` is not a variant of any type in this function's `fails` row ($names): $advice")])
     }
 }
 

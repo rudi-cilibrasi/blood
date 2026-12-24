@@ -2309,3 +2309,89 @@ fn id(x: u64) -> u64 { x }
     assert fx_site_is(sd.site, 0)
     assert fs_last_word(sd) == "the type this site needs is a named enum"
 }
+
+/// Regression for #2739: `fail .Name` against a struct in the `fails` row suggests a struct
+/// literal instead of `Type.Name`, skips sealed structs and unions, and preserves enum variants.
+test "target-typed fail suggests a struct literal when the fails row holds a matching struct" {
+    let hdr = """
+namespace std
+pub struct NotFound {}
+namespace other
+pub struct NotFound {}
+pub struct Sealed { priv code: u64 }
+pub struct Mixed { priv code: u64 }
+namespace third
+pub struct Sealed { priv code: u64 }
+namespace t
+pub struct TooBig { pub n: u64 }
+pub struct LocalSealed { priv code: u64 }
+pub struct Mixed {}
+priv struct PrivUnit {}
+pub enum E { NotFound, Other }
+pub enum OnlyOther { Other }
+"""
+    let nf = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { std.NotFound } { fail .NotFound }", "t.f")
+    assert nf == "`.NotFound` is not a variant of any type in this function's `fails` row (`std.NotFound`): `std.NotFound` is a struct; write `fail std.NotFound {}`"
+
+    let big_bare = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { TooBig } { fail .TooBig }", "t.f")
+    assert big_bare == "`.TooBig` is not a variant of any type in this function's `fails` row (`t.TooBig`): `t.TooBig` is a struct; write `fail t.TooBig { ... }`"
+
+    let big_rec = fs_bare_struct_diag("${hdr}pub fn f(n: u64) -> u64 fails { TooBig } { fail .TooBig { n } }", "t.f")
+    assert big_rec == "`.TooBig` is not a variant of any type in this function's `fails` row (`t.TooBig`): `t.TooBig` is a struct; write `fail t.TooBig { ... }`"
+
+    let big_call = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { TooBig } { fail .TooBig(1) }", "t.f")
+    assert big_call == "`.TooBig` is not a variant of any type in this function's `fails` row (`t.TooBig`): `t.TooBig` is a struct; write `fail t.TooBig { ... }`"
+
+    let with_enum = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { OnlyOther, std.NotFound } { fail .NotFound }", "t.f")
+    assert with_enum == "`.NotFound` is not a variant of any type in this function's `fails` row (`t.OnlyOther`, `std.NotFound`): `std.NotFound` is a struct; write `fail std.NotFound {}`"
+
+    let ambig = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { std.NotFound, other.NotFound } { fail .NotFound }", "t.f")
+    assert ambig == "`.NotFound` is not a variant of any type in this function's `fails` row (`other.NotFound`, `std.NotFound`): `other.NotFound`, `std.NotFound` are structs; write `fail other.NotFound {}` or `fail std.NotFound {}`"
+
+    let priv_unit = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { PrivUnit } { fail .PrivUnit }", "t.f")
+    assert priv_unit == "`.PrivUnit` is not a variant of any type in this function's `fails` row (`t.PrivUnit`): `t.PrivUnit` is a struct; write `fail t.PrivUnit {}`"
+
+    let local_sealed = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { LocalSealed } { fail .LocalSealed }", "t.f")
+    assert local_sealed == "`.LocalSealed` is not a variant of any type in this function's `fails` row (`t.LocalSealed`): `t.LocalSealed` is a struct; write `fail t.LocalSealed { ... }`"
+
+    let miss = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { std.NotFound } { fail .Nope }", "t.f")
+    assert miss == "`.Nope` is not a variant of any type in this function's `fails` row (`std.NotFound`): write the full type, as `Type.Nope`, or add the error type that declares it"
+
+    // Positive controls: suggested spellings and an enum variant sharing the struct's name pass.
+    let ok_nf = ct_check_program_at("${hdr}pub fn f() -> u64 fails { std.NotFound } { fail std.NotFound {} }", "t.f", "src/main.blood")?
+    assert ok_nf.cfg.header.fails.len() == 1
+    let ok_big = ct_check_program_at("${hdr}pub fn f(n: u64) -> u64 fails { TooBig } { fail t.TooBig { n } }", "t.f", "src/main.blood")?
+    assert ok_big.cfg.header.fails.len() == 1
+    let ok_priv = ct_check_program_at("${hdr}pub fn f() -> u64 fails { PrivUnit } { fail t.PrivUnit {} }", "t.f", "src/main.blood")?
+    assert ok_priv.cfg.header.fails.len() == 1
+    let ok_local_sealed = ct_check_program_at("${hdr}pub fn f() -> u64 fails { LocalSealed } { fail t.LocalSealed { code: 1 } }", "t.f", "src/main.blood")?
+    assert ok_local_sealed.cfg.header.fails.len() == 1
+    let ok_enum = ct_check_program_at("${hdr}pub fn f() -> u64 fails { std.NotFound, E } { fail .NotFound }", "t.f", "src/main.blood")?
+    assert ok_enum.cfg.header.fails.len() == 2
+
+    // Sealed cross-namespace, mixed writable/sealed, keyword-escaped, unnamed, and union rows.
+    let sealed_diag = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { other.Sealed } { fail .Sealed }", "t.f")
+    assert sealed_diag == "`.Sealed` is not a variant of any type in this function's `fails` row (`other.Sealed`): `other.Sealed` is a struct and cannot be built directly here; call a constructor or raise an existing value"
+
+    let sealed_two = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { other.Sealed, third.Sealed } { fail .Sealed }", "t.f")
+    let sealed_tail = "are structs and cannot be built directly here; call a constructor or raise an existing value"
+    assert sealed_two.ends_with(": `other.Sealed`, `third.Sealed` $sealed_tail") || sealed_two.ends_with(": `third.Sealed`, `other.Sealed` $sealed_tail")
+
+    let mixed_diag = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Mixed, other.Mixed } { fail .Mixed }", "t.f")
+    assert mixed_diag.starts_with("`.Mixed` is not a variant of any type in this function's `fails` row (")
+    assert mixed_diag.ends_with("): `t.Mixed` is a struct; write `fail t.Mixed {}` (`other.Mixed` cannot be built directly here)")
+
+    let named_env = fn_named_failure_env()
+    named_env.sigs.names[0] = "if.mut"
+    let slot0 = blood.SlotPath { slots: [0] }
+    let fwd = blood.SlotPath { slots: [], forwarded: true }
+    let self_path = blood.SlotPath { slots: [] }
+    assert fail_struct_hint(named_env, "mut", [fwd, self_path, slot0.clone(), slot0.clone()], fx_at(0))? == "`r#if.r#mut` is a struct; write `fail r#if.r#mut {}`"
+    named_env.sigs.names[0] = "?"
+    assert fail_struct_hint(named_env, "?", [slot0.clone()], fx_at(0))? == ""
+    named_env.sigs.names[0] = ""
+    assert fail_struct_hint(named_env, "mut", [slot0.clone()], fx_at(0))? == ""
+    named_env.sigs.names[0] = "t.Raw"
+    named_env.sigs.sigs[0] = fx_sig([], .Struct { origin: blood.NominalOrigin { a: 1, b: 0 }, ownership: .Affine, repr: .Union, fields: [] })
+    assert fail_struct_hint(named_env, "Raw", [slot0], fx_at(0))? == ""
+}
