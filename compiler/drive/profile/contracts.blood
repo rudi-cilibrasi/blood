@@ -1,9 +1,9 @@
-/// `blood prove`: which `requires` and `ensures` clauses hold for every input. Shares target
+/// `blood proof`: which `requires` and `ensures` clauses hold for every input. Shares target
 /// resolution and body decoding with `blood profile --prove`, encodes each body with `blood.smt`
 /// and asks an external solver. Nothing the compiler builds depends on the answer.
 namespace blood.drive;
 
-/// How `blood prove` runs, apart from its targets.
+/// How `blood proof` runs, apart from its targets.
 pub struct ContractOptions {
     /// The solver to run: an SMT-LIB 2 program that takes a script path, such as `z3`.
     solver: str = "z3"
@@ -39,7 +39,7 @@ pub struct ContractGoal {
 @derive(std.Eq, std.Show, std.Json)
 pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal> }
 
-/// `blood prove`'s answer. `skipped` counts functions with no closed body: generic, intrinsic, or
+/// `blood proof`'s answer. `skipped` counts functions with no closed body: generic, intrinsic, or
 /// needing services nobody provides.
 @derive(std.Eq, std.Show, std.Json)
 pub struct ContractReport {
@@ -287,7 +287,7 @@ priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answer: Option<
 priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: ImportSites, opts: ContractOptions, mut rep: ContractReport) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     let answers: Vec<str> = []
     if !opts.list && jobs.len() != 0 {
-        let dir = try { blood.drive_core.scratch_work_dir("blood-prove")? } catch {
+        let dir = try { blood.drive_core.scratch_work_dir("blood-proof")? } catch {
             blood.drive_core.IoFailed { path, .. } => return .Some("cannot create a scratch directory under `$path`")
         }
         defer { std.os.remove_all(dir) ?? () }

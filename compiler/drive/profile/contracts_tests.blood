@@ -1,12 +1,12 @@
-/// `blood prove` from the command line to its report. No test here needs a solver.
+/// `blood proof` from the command line to its report. No test here needs a solver.
 namespace blood.drive;
 
-test "prove parses its targets, solver and list switch" {
-    let all = pa(["prove"])?
+test "proof parses its targets, solver and list switch" {
+    let all = pa(["proof"])?
     assert all.cmd is Command.Profile { req } && req.mode is .Contracts { targets, options } && targets == ["."] && options.solver == "z3" && !options.list
-    let some = pa(["prove", "--list", "--solver", "/opt/z3", "a.blood", "app.f"])?
+    let some = pa(["proof", "--list", "--solver", "/opt/z3", "a.blood", "app.f"])?
     assert some.cmd is Command.Profile { req } && req.mode is .Contracts { targets, options } && targets == ["a.blood", "app.f"] && options.solver == "/opt/z3" && options.list
-    assert try { let _ = pa(["prove", "--solver", " ", "app.f"])?; false } catch { CliError.BadOperand { arg, .. } => arg == "--solver", _ => ? }
+    assert try { let _ = pa(["proof", "--solver", " ", "app.f"])?; false } catch { CliError.BadOperand { arg, .. } => arg == "--solver", _ => ? }
 }
 
 test "the contract report names the clause, the input and the reason" {
@@ -19,7 +19,7 @@ test "the contract report names the clause, the input and the reason" {
     assert std.json.decode<ContractReport>(render_contract_report(rep, .Json).text.trim())? == rep
 }
 
-test "prove --list finds each clause once, and a missing solver is an error" {
+test "proof --list finds each clause once, and a missing solver is an error" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-list")?
         let dir = std.sys.Fs.resolve(raw_dir)?

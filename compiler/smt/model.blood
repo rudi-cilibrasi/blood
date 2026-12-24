@@ -1,4 +1,4 @@
-/// What `blood prove` hands its solver: closed BIR bodies in, contract goals over SMT-LIB terms out.
+/// What `blood proof` hands its solver: closed BIR bodies in, contract goals over SMT-LIB terms out.
 /// This is opt-in and outside the compiler's trust base. `compiler/prove` never reads it, no guard
 /// is removed because of it, and every contract still runs.
 namespace blood.smt;
