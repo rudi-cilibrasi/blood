@@ -17,7 +17,7 @@ test "the contract list names the clause, the call and the declaration" {
     assert std.json.decode<ContractReport>(render_contract_report(rep, .Json).text.trim())? == rep
 }
 
-test "proof --list finds each clause once, and refuses an unknown target" {
+test "proof --list finds each clause once, closures included, and refuses an unknown target" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-list")?
         let dir = std.sys.Fs.resolve(raw_dir)?
@@ -31,7 +31,7 @@ test "proof --list finds each clause once, and refuses an unknown target" {
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 97 }, "")?
         let ws = "$dir/ws"
         b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
-        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\npub fn half(n: u64) -> u64 ensures { r => r <= n } { n / 2 }\npub fn plain(n: u64) -> u64 { n }\n")
+        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\npub fn half(n: u64) -> u64 ensures { r => r <= n } { n / 2 }\npub fn plain(n: u64) -> u64 { n }\nfn apply(n: u64, f: |u64| -> u64) -> u64 { f(n) }\npub fn hidden(b: u64) -> u64 { apply(b, |n: u64| -> u64 { take(b, n) }) }\npub fn twice(b: u64) -> u64 { defer { let _ = take(b, b) }; if b == 7 { return 1 }; b }\n")
         let runs: [(str, u8); 2] = [("app", 0), ("app.nosuch", 1)]
         for (target, code) in runs {
             let req = ProfileRequest { entry: target.clone(), mode: .Contracts { targets: [target.clone()] } }
@@ -42,9 +42,13 @@ test "proof --list finds each clause once, and refuses an unknown target" {
             assert out.code == code
             if code != 0 { assert out.text.contains("app.nosuch"); continue }
             let rep = std.json.decode<ContractReport>(out.text.trim())?
-            assert rep.listed == 2 && rep.defs.len() == 2
+            assert rep.listed == 4 && rep.defs.len() == 4
             assert rep.defs[0].name == "app.careless" && rep.defs[0].clauses[0].callee == "app.take" && rep.defs[0].clauses[0].line == 3
             assert rep.defs[1].name == "app.half" && rep.defs[1].clauses[0].clause == "ensures"
+            // The call is in a closure, which is a unit of its own.
+            assert rep.defs[2].name == "app.hidden" && rep.defs[2].clauses.len() == 1 && rep.defs[2].clauses[0].callee == "app.take" && rep.defs[2].clauses[0].line == 7
+            // Copied onto both ways out, listed once.
+            assert rep.defs[3].name == "app.twice" && rep.defs[3].clauses.len() == 1
         }
     }
 }

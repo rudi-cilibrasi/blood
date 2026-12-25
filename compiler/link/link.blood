@@ -140,6 +140,9 @@ priv fn read_unit_frame_with_probe(u: blood.Unit, body: Vec<u8>, mut probe: Vec<
     f
 }
 
+/// `u`'s body for a reader that follows no reference: `def` and callees keep their slot numbers.
+pub fn unit_frame(u: blood.Unit) -> compiler.BirFunction fails { blood.Unsupported, std.Malformed } { read_unit_frame(u, u.body)? }
+
 /// `u`'s function read from `body` in place of `u.body`.
 priv fn read_unit_frame(u: blood.Unit, body: Vec<u8>) -> compiler.BirFunction fails { blood.Unsupported, std.Malformed } {
     let probe = Vec.filled(u.refs.len(), DUMMY_PROBE_REF)

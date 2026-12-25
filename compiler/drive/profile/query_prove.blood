@@ -402,6 +402,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let open = try { prof_k2_access_open(mut cls_cs, c.id)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             if open is .Some(false) { fns.push(move c.name) } else { skipped_fns += 1u64 }
         }
+        if req.mode is ProfileMode.Contracts { .. } {
+            fns = try { contract_pick(mut cls_cs, fns, id_by_name, request)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+        }
     }
     // Keep the exact resolved package, namespace, and label for every root. A same-named
     // definition in another package is not part of this request.
@@ -457,6 +460,20 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 def_by_hash.insert(blood.DefSubject.id(blood.DefSubject.Definition { hi: e.id.hi, lo: e.id.lo }), e.name.clone())
             }
         }
+        if listing {
+            let wanted: Vec<ContractRoot> = []
+            for r in selected {
+                let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
+                let .Some(dn) = name_by_id.get_view(rid) else { continue }
+                if fn_set.contains(dn) { wanted.push(ContractRoot { product: r.product, name: r.name.clone(), def: dn.to_owned(), id: rid }) }
+            }
+            try { contract_list(mut cs, wanted, sites, mut contracts)? } catch {
+                blood.Unsupported { .. } => return qv2_b2b_host_fault("proof: unsupported unit body", fmt)
+                std.Malformed { .. } => return qv2_b2b_host_fault("proof: corrupt unit body", fmt)
+                fault => return qv2_b2b_qfault(fault, fmt)
+            }
+            return render_contract_report(contracts, fmt)
+        }
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
             let .Some(dn) = name_by_id.get_view(rid) else { continue }
@@ -466,21 +483,6 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let unit_names = prof_k2_unit_names(link)
             if want_labels {
                 prof_k2_collect_prove_labels(prog, unit_names, name_by_id, def_by_hash, sites, fn_set, mut seen_units, mut sym_labels)
-            }
-            if listing {
-                let own_unit: Option<u64> = for ui in 0..prog.units.len() {
-                    if unit_names.get_view(prog.units[ui].id) is .Some(un) && un == dn { break .Some(ui) }
-                } else { .None }
-                let .Some(ui) = own_unit else { contracts.skipped += 1; continue }
-                let clauses = try { contract_clauses(prog, ui, unit_names, dn, sites)? } catch {
-                    blood.Unsupported { .. } => return qv2_b2b_host_fault("proof: unsupported unit body for `${r.name}`", fmt)
-                    std.Malformed { .. } => return qv2_b2b_host_fault("proof: corrupt unit body for `${r.name}`", fmt)
-                }
-                if clauses.len() != 0 {
-                    contracts.listed += clauses.len()
-                    contracts.defs.push(ContractDef { name: r.name.clone(), file: prof_k2_site_path(sites, dn), clauses: move clauses })
-                }
-                continue
             }
             let own = match prof_k2_decode_own_body(prog.units, unit_names, dn, r.name, fmt) {
                 .Ok(body) => body

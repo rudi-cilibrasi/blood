@@ -32,7 +32,7 @@ priv fn contract_traps(f: compiler.BirFunction, kind: compiler.BirTrapKind) -> V
     out
 }
 
-/// The clauses of the function in unit `ui`, its own `ensures` first and then its calls' `requires`.
+/// The clauses in unit `ui` of the function `def`: `ensures` first, then the `requires` of its calls.
 priv fn contract_clauses(
     prog: blood.query.ClosedBundle,
     ui: u64,
@@ -72,6 +72,121 @@ priv fn contract_clauses(
         }
     }
     out
+}
+
+/// A function the run was asked about.
+priv struct ContractRoot { product: blood_core.Product, name: str, def: blood_core.DefName, id: blood_core.DefId }
+
+/// Whether a unit's own body checks a `requires` (`pre`) or an `ensures` (`post`).
+@derive(Copy)
+priv struct ContractMarks { pre: bool, post: bool }
+
+/// The marks of `unit`'s body. One that can't be read counts as having both, so nothing is skipped
+/// for want of an answer.
+priv fn contract_marks(unit: blood.Unit) -> ContractMarks {
+    let unread = ContractMarks { pre: true, post: true }
+    let f = try { blood.link.unit_frame(unit)? } catch { blood.Unsupported { .. } => return unread, std.Malformed { .. } => return unread }
+    ContractMarks { pre: contract_traps(f, .RequiresViolation).len() != 0, post: contract_traps(f, .EnsuresViolation).len() != 0 }
+}
+
+/// Whether the function `id` or a closure in it has an `ensures`, or directly calls something with
+/// a `requires`. `None` when that hangs on units not settled yet, which are added to `missing`.
+/// `marks` remembers every unit read so far.
+priv fn contract_wanted(mut cs: blood.query.QuerySession, id: blood_core.DefId, mut marks: Map<blood.query.DevKey, ContractMarks>, mut missing: Set<blood.query.DevKey>) -> Option<bool> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let seen: Set<blood.query.DevKey> = []
+    let known = true
+    // A closure is a unit of its own, under the id of the function that holds it.
+    let work: Vec<blood.query.DevKey> = [blood.query.DevKey { id }]
+    while (try work.pop()).ok() is .Some(key) {
+        if !seen.insert(key) { continue }
+        let body = cs.instance_parts(key)?
+        let .Some(b) = body else { missing.insert(key); known = false; continue }
+        let mine = contract_marks(b.unit)
+        marks.insert(key, mine)
+        if mine.post { return .Some(true) }
+        for c in b.calls {
+            if marks.lookup(c) is .None {
+                if cs.instance_parts(c)? is .Some(callee) { marks.insert(c, contract_marks(callee.unit)) }
+                else { missing.insert(c); known = false }
+            }
+            if marks.lookup(c) is .Some(m) && m.pre { return .Some(true) }
+            if c.id == id { work.push(c) }
+        }
+    }
+    if known { .Some(false) } else { .None }
+}
+
+/// The functions of `fns` with a contract to prove. Planning a link costs as much as everything the
+/// function reaches, and most functions have no contract, so this asks the checked bodies first.
+/// A function is kept whenever that gives no clear answer.
+priv fn contract_pick(mut cs: blood.query.QuerySession, fns: Vec<blood_core.DefName>, ids: Map<blood_core.DefName, blood_core.DefId>, request: blood.query.QueryRequest) -> Vec<blood_core.DefName> needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+    let keep: Vec<Option<bool>> = [.None for _ in fns]
+    let marks: Map<blood.query.DevKey, ContractMarks> = Map.new()
+    let missing: Set<blood.query.DevKey> = []
+    for n in fns { if ids.lookup(n) is .Some(id) { missing.insert(blood.query.DevKey { id }) } }
+    // The functions themselves, then the generic instances and closures they name, then what those
+    // closures call. Closures nest, but a function nested deeper than this is simply kept.
+    for _ in 0..4 {
+        if missing.len() == 0 { break }
+        let products = [k.instance() for k in missing.items_view()]
+        let more = request.clone()
+        more.scope = blood.query.QueryScope.Roots(products.clone())
+        if !cs.inspect_more(products, more)? || !cs.is_clean() { return fns.clone() }
+        missing = []
+        for i in 0..fns.len() {
+            if keep[i] is .None && ids.lookup(fns[i]) is .Some(id) { keep[i] = contract_wanted(mut cs, id, mut marks, mut missing)? }
+        }
+    }
+    [fns[i].clone() for i in 0..fns.len() if keep[i] ?? true]
+}
+
+/// The clauses of every function in `wanted`, in the order given, each with those of the closures in
+/// it.
+///
+/// Closing a function gathers everything it can reach, which costs far more than reading it. A
+/// closed bundle holds the same bodies for each function inside it as that function's own bundle
+/// would, so the largest go first and every wanted function found inside is done from there.
+priv fn contract_list(mut cs: blood.query.QuerySession, wanted: Vec<ContractRoot>, sites: ImportSites, mut rep: ContractReport) needs { std.sys.Fs } fails { blood.query.QueryFault, blood.Unsupported, std.Malformed } {
+    let waiting: Map<blood_core.DefId, u64> = Map.with_capacity(wanted.len())
+    let order: Vec<(u64, u64)> = []
+    for i in 0..wanted.len() {
+        waiting.insert(wanted[i].id, i)
+        order.push((std.u64.MAX - cs.selected_link(wanted[i].product)?.units.len(), i))
+    }
+    order.sort()
+    let found: Vec<Vec<ContractClause>> = [[] for _ in wanted]
+    for (_, first) in order {
+        if !waiting.contains(wanted[first].id) { continue }
+        let prog = cs.closed(wanted[first].product)?
+        let link = cs.selected_link(wanted[first].product)?
+        let unit_names = prof_k2_unit_names(link)
+        let keys: Map<blood.link.UnitId, blood.query.DevKey> = Map.with_capacity(link.units.len())
+        for row in link.units { keys.insert(row.id, row.key) }
+        for ui in 0..prog.units.len() {
+            let .Some(key) = keys.lookup(prog.units[ui].id) else { continue }
+            if key.specialization is .Some(_) { continue }
+            let .Some(i) = waiting.remove(key.id) else { continue }
+            let seen: Set<u64> = []
+            let work: Vec<u64> = [ui]
+            while (try work.pop()).ok() is .Some(at) {
+                if !seen.insert(at) { continue }
+                for c in contract_clauses(prog, at, unit_names, wanted[i].def, sites)? {
+                    // The compiler copies a `defer` onto every way out: one clause, listed once.
+                    if !(for f in found[i] { if f == c { break true } } else { false }) { found[i].push(c.clone()) }
+                }
+                for h in prog.units[at].unit.refs {
+                    if h is .Some(hash) && prog.unit_by_hash.lookup(hash) is .Some(t) && keys.lookup(prog.units[t].id) is .Some(k) && k.id == key.id { work.push(t) }
+                }
+            }
+        }
+        // Its own unit is missing: there is no body to read.
+        if waiting.remove(wanted[first].id) is .Some(_) { rep.skipped += 1 }
+    }
+    for i in 0..wanted.len() {
+        if found[i].len() == 0 { continue }
+        rep.listed += found[i].len()
+        rep.defs.push(ContractDef { name: wanted[i].name.clone(), file: prof_k2_site_path(sites, wanted[i].def), clauses: found[i].clone() })
+    }
 }
 
 pub fn render_contract_report(rep: ContractReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
