@@ -1,9 +1,6 @@
 /// The solver script for an [[Encoding]], and the verdicts read back from the solver's answer.
 namespace blood.smt;
 
-/// Milliseconds the solver may spend on one question.
-pub const SOLVER_TIMEOUT_MS: u64 = 5000
-
 @derive(Eq)
 pub enum Verdict {
     /// No input reaches the violation.
@@ -14,6 +11,8 @@ pub enum Verdict {
     /// The solver found an input that breaks the contract, as `name = value` pairs.
     Refuted { inputs: Vec<(str, str)> }
     Unknown { why: str }
+    /// The solver gave no usable answer: another one, or more time, may still settle it.
+    Open
 }
 
 /// The inputs worth printing for `g`.
@@ -22,13 +21,15 @@ priv fn shown(enc: Encoding, g: Goal) -> Vec<Input> {
 }
 
 /// A script that answers, for each goal that can be asked, whether a violation is reachable, with
-/// the input that reaches it, and then whether the check is reachable.
-pub fn script(enc: Encoding) -> str {
-    let out = "(set-option :produce-models true)\n(set-option :timeout $SOLVER_TIMEOUT_MS)\n(set-logic QF_BV)\n"
+/// the input that reaches it, and then whether the check is reachable. `only` asks about one goal.
+/// It sets no time limit, which every solver spells its own way: the caller stops the process.
+pub fn script(enc: Encoding, only: Option<u64>) -> str {
+    let out = "(set-option :produce-models true)\n(set-logic QF_BV)\n"
     out.push(enc.text)
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]
         if g.blocked is .Some(_) { continue }
+        if only is .Some(o) && o != i { continue }
         out.push("(echo \"@bad $i\")\n(push 1)\n(assert ${g.bad})\n(check-sat)\n")
         let ask = ""
         for v in shown(enc, g) { ask.push(" ${v.sym}") }
@@ -86,12 +87,36 @@ priv fn model(inputs: Vec<Input>, text: str) -> Option<Vec<(str, str)>> {
     .Some(out)
 }
 
+/// A printed line without the quotes some solvers keep around an `echo`.
+priv fn bare(line: str) -> str {
+    let l = line.trim()
+    if l.len() > 1 && l.starts_with("\"") && l.ends_with("\"") { l[1..l.len() - 1].clone() } else { l.clone() }
+}
+
+/// The first solver error, other than the one a well-formed script causes: asking for the input
+/// after `unsat`, when there is none. Solvers word that differently, so it is known by its place,
+/// and only one is allowed there: a second would be a failed `pop`, which could fake a proof.
+priv fn complaint(answer: str) -> Option<str> {
+    let asking = false
+    let excused = false
+    for line in answer.lines() {
+        let l = bare(line)
+        if l.starts_with("@") { asking = l.starts_with("@bad "); excused = false; continue }
+        if asking && l == "unsat" { excused = true; continue }
+        if l.contains("(error") {
+            if !excused { return .Some(l) }
+            excused = false
+        }
+    }
+    .None
+}
+
 /// The lines the solver printed after the line `mark`, up to the next marker.
 priv fn section(answer: str, mark: str) -> Option<str> {
     let inside = false
     let out = ""
     for line in answer.lines() {
-        let l = line.trim()
+        let l = bare(line)
         if l.starts_with("@") {
             if inside { return .Some(out) }
             inside = l == mark
@@ -105,32 +130,32 @@ priv fn first_line(s: str) -> str {
     ""
 }
 
-/// The verdict on every goal. Any solver error outside the one expected complaint (asking for a
-/// model that does not exist) voids the whole answer, so a malformed script never proves anything.
+/// The verdict on every goal, [[Verdict.Open]] where the answer says nothing definite. An
+/// unexpected solver error voids the whole answer, so a malformed script never proves anything.
 pub fn verdicts(enc: Encoding, answer: str) -> Vec<Verdict> {
-    let broken: Option<str> = .None
-    for line in answer.lines() {
-        if line.contains("(error") && !line.contains("model is not available") && broken is .None { broken = .Some(line.trim()) }
-    }
+    let broken = complaint(answer) is .Some(_)
     let out: Vec<Verdict> = []
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]
         if g.blocked is .Some(why) { out.push(.Unknown { why: why.clone() }); continue }
-        if broken is .Some(why) { out.push(.Unknown { why: "the solver refused the question: $why" }); continue }
-        let .Some(bad) = section(answer, "@bad $i") else { out.push(.Unknown { why: "the solver stopped before answering" }); continue }
-        let .Some(reach) = section(answer, "@reach $i") else { out.push(.Unknown { why: "the solver stopped before answering" }); continue }
+        if broken { out.push(.Open); continue }
+        let .Some(bad) = section(answer, "@bad $i") else { out.push(.Open); continue }
         out.push(match first_line(bad) {
-            "unsat" => if first_line(reach) == "unsat" { Verdict.Unreachable } else { .Proved }
+            "unsat" => match first_line(section(answer, "@reach $i") ?? "") {
+                "unsat" => Verdict.Unreachable
+                "sat" => .Proved
+                _ => .Open
+            }
             "sat" => {
                 if g.inexact is .Some(why) { .Unknown { why: "it depends on ${why}" } }
                 else {
                     match model(shown(enc, g), bad) {
                         .Some(inputs) => .Refuted { inputs }
-                        .None => .Unknown { why: "the solver found an input but did not print it" }
+                        .None => .Open
                     }
                 }
             }
-            _ => .Unknown { why: "the solver gave up after ${SOLVER_TIMEOUT_MS / 1000}s" }
+            _ => .Open
         })
     }
     out

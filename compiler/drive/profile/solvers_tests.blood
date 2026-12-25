@@ -1,0 +1,50 @@
+/// The solver race, with shell scripts standing in for solvers.
+namespace blood.drive;
+
+priv const SV_PROVED: str = "echo '@bad 0'; echo unsat; echo '@reach 0'; echo sat; echo '@end'"
+
+priv fn sv_solver(dir: str, name: str, body: str) -> Solver needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    b2b_put(dir, name, "#!/bin/sh\necho $$$$ >> \"$dir/pids\"\n$body\n")
+    lc_chmod_tree("u+x", "$dir/$name")
+    Solver { path: "$dir/$name", args: [] }
+}
+
+priv fn sv_enc() -> blood.smt.Encoding {
+    blood.smt.Encoding { text: "", inputs: [], goals: [blood.smt.Goal { kind: .Ensures, site: .None, known: 0, reach: "true", bad: "false", inexact: .None }] }
+}
+
+test "the first definite answer wins and every other solver is killed" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-race")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let slow = sv_solver(dir, "slow", "exec sleep 60")
+        let broken = sv_solver(dir, "broken", "echo '(error \"no\")'; $SV_PROVED")
+        let good = sv_solver(dir, "good", SV_PROVED)
+        let start = std.rt.monotonic_ns()
+        let out = solver_answers([slow, broken, good], dir, [sv_enc(), sv_enc()], 2)
+        let took_ms = (std.rt.monotonic_ns() - start) / 1000000
+        assert out is .Ok(all) && all.len() == 2 && all[0][0] is .Proved && all[1][0] is .Proved
+        // Waiting the slow one out would take the first limit and then the race's as well.
+        assert took_ms < SOLVER_FIRST_MS + SOLVER_RACE_MS
+        let pids = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of())
+        // Two first tries, and a race of three for each question.
+        assert pids.lines().len() >= 4
+        for line in pids.lines() {
+            let pid = std.num.parse_u64(line.trim())?
+            assert try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { .. } => true }
+        }
+    }
+}
+
+test "a question nobody answers stays open" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-open")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let mute = sv_solver(dir, "mute", "exit 0")
+        assert solver_answers([mute], dir, [sv_enc()], 4) is .Ok(all) && all[0][0] is .Open
+        assert solver_find("$dir/mute, $dir/none") is .Err(why) && why.contains("$dir/none")
+        assert solver_find("$dir/mute") is .Ok(one) && one.len() == 1
+    }
+}

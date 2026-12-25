@@ -744,6 +744,19 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     }
 }
 
+/// One checked unit before any link or close, and the units it calls.
+pub struct InstanceParts { unit: blood.Unit, calls: Vec<DevKey> }
+
+/// The checked body at `key` and what it calls, when this evaluation settled that instance.
+/// Reads one body, where [[QuerySession.closed]] gathers everything a root can reach.
+pub fn QuerySession.instance_parts(mut cs: QuerySession, key: DevKey) -> Option<InstanceParts> needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(raw) = cs.output_nocache(key.instance(), .CheckedUnit)? else { return .None }
+    let .Some(edges) = cs.output_nocache(key.instance(), .Calls)? else { return .None }
+    let body = decode_instance_body(raw.view_of()) ?? fail QueryFault.Invalid
+    let calls = decode_answer<Vec<UnitCall>>(edges.view_of()) ?? fail QueryFault.Invalid
+    .Some(InstanceParts { unit: move body.unit, calls: [c.key for c in calls] })
+}
+
 pub fn QuerySession.closed(mut cs: QuerySession, root: blood_core.Product) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
     let link = selected_root(cs, root)?
     let bypass = close_cache_env_bypass() || cs.reader.cache.mode is .Cold

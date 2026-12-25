@@ -86,7 +86,7 @@ pub const VERB_SPECS: [VerbSpec; 20] = [
     VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--symbols] [--target TRIPLE] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --symbols --target=", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
-    VerbSpec { kind: CommandVerb.Proof, verb: "proof", args_help: "[--list] [--solver PATH] [FILE|DIR|SYM...]", flags: "--list --solver=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
+    VerbSpec { kind: CommandVerb.Proof, verb: "proof", args_help: "[--list] [--solver NAME,...] [FILE|DIR|SYM...]", flags: "--list --solver=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --smells --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
     VerbSpec { kind: CommandVerb.Guide, verb: "guide", args_help: "[topic|list]", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec {
@@ -911,8 +911,8 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
         }
         CommandVerb.Proof => {
             let targets: Vec<str> = if split.positionals.len() == 0 { ["."] } else { split.positionals.clone() }
-            let solver = split.values.lookup("--solver") ?? "z3"
-            if solver.trim() == "" { fail CliError.BadOperand { verb: verb.clone(), arg: "--solver", want: "a solver program" } }
+            let solver = split.values.lookup("--solver") ?? ""
+            if split.values.contains("--solver") && solver.trim() == "" { fail CliError.BadOperand { verb: verb.clone(), arg: "--solver", want: "a solver program" } }
             let options = ContractOptions { solver, list: split.switches.contains("--list") }
             Command.Profile { req: ProfileRequest { entry: targets[0].clone(), mode: .Contracts { targets, options } } }
         }
@@ -1108,7 +1108,7 @@ pub const EVERYDAY_VERBS: [EverydayVerb; 13] = [
     EverydayVerb { verb: "map", blurb: "workspace tree, module deps & outline (many PATH|GLOB)" },
     EverydayVerb { verb: "show", blurb: "inspect symbols in one call: source, --sig, --callers" },
     EverydayVerb { verb: "profile", blurb: "1-screen runtime + compiler performance diagnosis" },
-    EverydayVerb { verb: "proof", blurb: "prove requires/ensures for every input with an external solver (--list)" },
+    EverydayVerb { verb: "proof", blurb: "prove requires/ensures for every input with external solvers (--list)" },
     EverydayVerb { verb: "bench", blurb: "statistical benchmark harness & regression gate" },
     EverydayVerb { verb: "pkg", blurb: "manage dependencies (add, remove, update, lock, fetch, why, info)" },
     EverydayVerb { verb: "toolchain", blurb: "manage compiler versions (install, list, default, use)" },

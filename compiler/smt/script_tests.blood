@@ -19,11 +19,27 @@ priv fn st_one(move inexact: Option<str>, answer: str) -> Verdict { verdicts(st_
 test "only a clean unsat proves a goal" {
     assert st_one(.None, "@bad 0\nunsat\n(error \"line 9: model is not available\")\n@reach 0\nsat\n@end\n") is .Proved
     assert st_one(.None, "@bad 0\nunsat\n@reach 0\nunsat\n@end\n") is .Unreachable
-    assert st_one(.None, "@bad 0\nunknown\n@reach 0\nsat\n@end\n") is .Unknown
-    assert st_one(.None, "") is .Unknown
-    assert st_one(.None, "@bad 0\nunsat\n") is .Unknown
+    assert st_one(.None, "@bad 0\nunknown\n@reach 0\nsat\n@end\n") is .Open
+    assert st_one(.None, "") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n") is .Open
     // A script the solver partly rejected proves nothing, whatever it answers afterwards.
-    assert st_one(.None, "(error \"line 4: unknown constant t0\")\n@bad 0\nunsat\n@reach 0\nsat\n@end\n") is .Unknown
+    assert st_one(.None, "(error \"line 4: unknown constant t0\")\n@bad 0\nunsat\n@reach 0\nsat\n@end\n") is .Open
+}
+
+test "only the one error a missing model causes is excused" {
+    // Yices words it differently, and cvc5 quotes what it echoes.
+    assert st_one(.None, "@bad 0\nunsat\n(error \"the context is unsatisfiable\")\n@reach 0\nsat\n@end\n") is .Proved
+    assert st_one(.None, "\"@bad 0\"\nunsat\n\"@reach 0\"\nsat\n\"@end\"\n") is .Proved
+    // A second one may be a failed `pop`, which leaves the violation assumed from then on.
+    assert st_one(.None, "@bad 0\nunsat\n(error \"no model\")\n(error \"pop\")\n@reach 0\nsat\n@end\n") is .Open
+    assert st_one(.None, "@bad 0\nunsat\n@reach 0\nunsat\n(error \"pop\")\n@end\n") is .Open
+    // Not knowing whether the check can be reached is not knowing whether the proof is empty.
+    assert st_one(.None, "@bad 0\nunsat\n@reach 0\nunknown\n@end\n") is .Open
+}
+
+test "a script can ask about one goal" {
+    let one = script(st_enc([st_goal(.None), st_goal(.None)]), .Some(1))
+    assert one.contains("@bad 1") && !one.contains("@bad 0")
 }
 
 test "a counterexample prints source values, and an inexact one is unknown" {
@@ -43,6 +59,6 @@ test "a goal the encoder gave up on is never sent" {
     let g = st_goal(.None)
     g.blocked = .Some("recursion")
     let enc = st_enc([g])
-    assert !script(enc).contains("@bad 0")
+    assert !script(enc, .None).contains("@bad 0")
     assert verdicts(enc, "@end\n")[0] is .Unknown { why } && why == "recursion"
 }

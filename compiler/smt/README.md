@@ -5,14 +5,17 @@
 `blood proof [FILE|DIR|SYM...]` asks an SMT solver whether a `requires` or `ensures` clause can fail for
 any input. `compiler/smt` turns one BIR function into SMT-LIB 2 text (`encode.blood`) and reads the
 answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` finds the functions and
-runs the solver.
+`solvers.blood` runs the solvers.
 
 ## Invariants and trust boundaries
 
 - **Advice, not a guard.** No check is removed, no proof is stored and no build reads a verdict.
   `requires` and `ensures` stay runtime contracts. `compiler/prove` keeps its no-SMT rule and never
   depends on this package.
-- **The solver is a trusted outside program.** Blood ships none and `check`, `test` and `build` never
+- **Solvers race.** The fastest one installed gets each function's questions with a short limit. What it
+  leaves open goes to all of them at once: the first definite answer wins and the rest are killed. So
+  one wrong solver is enough for a wrong verdict. `--solver A,B` picks them.
+- **A solver is a trusted outside program.** Blood ships none and `check`, `test` and `build` never
   start one. `--list` shows the clauses without a solver.
 - **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any
   value. So `proved` still holds, and an input that depends on such a value is reported as `unknown`
@@ -20,6 +23,8 @@ runs the solver.
 - **Only a clean `unsat` proves.** Any unexpected solver error, a timeout or a cut-off answer is
   `unknown`. A check no input reaches is `unreachable`, because a contradictory `requires` would
   otherwise prove anything.
+- **Skip only on a clear answer.** Most functions have no contract and are never linked. One whose body,
+  closures or callees could not be read is kept, so the list never misses a clause to save time.
 
 ## What a verdict covers
 
@@ -34,4 +39,6 @@ runs the solver.
 - **Struct inputs are any field values.** A counterexample may name a value that no public function can
   build. State the invariant in `requires`, or read the verdict as "this function alone does not
   ensure it".
+- A closure is checked under the function that holds it. What it is called with is not tracked, so its
+  clauses are `proved` or `unknown`.
 - A clause called through a function value is not listed, and neither is a trap inside an `ensures`.

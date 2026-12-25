@@ -402,6 +402,9 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let open = try { prof_k2_access_open(mut cls_cs, c.id)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             if open is .Some(false) { fns.push(move c.name) } else { skipped_fns += 1u64 }
         }
+        if req.mode is ProfileMode.Contracts { .. } {
+            fns = try { contract_pick(mut cls_cs, fns, id_by_name, request)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+        }
     }
     // Keep the exact resolved package, namespace, and label for every root. A same-named
     // definition in another package is not part of this request.
@@ -457,8 +460,18 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 def_by_hash.insert(blood.DefSubject.id(blood.DefSubject.Definition { hi: e.id.hi, lo: e.id.lo }), e.name.clone())
             }
         }
-        let jobs: Vec<ContractJob> = []
-        let bodies = ContractBodies {}
+        if contracts is .Some(opts) {
+            let wanted: Vec<ContractRoot> = []
+            for r in selected {
+                let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
+                let .Some(dn) = name_by_id.get_view(rid) else { continue }
+                if fn_set.contains(dn) { wanted.push(ContractRoot { product: r.product, name: r.name.clone(), def: dn.to_owned(), id: rid }) }
+            }
+            let bodies = ContractBodies {}
+            let jobs = try { contract_jobs(mut cs, wanted, mut bodies, sites, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+            if contract_finish(jobs, bodies, sites, opts, mut contract_rep) is .Some(why) { return qv2_b2b_host_fault("proof: $why", fmt) }
+            return render_contract_report(contract_rep, fmt)
+        }
         for r in selected {
             let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
             let .Some(dn) = name_by_id.get_view(rid) else { continue }
@@ -468,14 +481,6 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let unit_names = prof_k2_unit_names(link)
             if want_labels {
                 prof_k2_collect_prove_labels(prog, unit_names, name_by_id, def_by_hash, sites, fn_set, mut seen_units, mut sym_labels)
-            }
-            if contracts is .Some(_) {
-                let root_unit: Option<u64> = for ui in 0..prog.units.len() {
-                    if unit_names.get_view(prog.units[ui].id) is .Some(un) && un == dn { break .Some(ui) }
-                } else { .None }
-                let .Some(ui) = root_unit else { contract_rep.skipped += 1; continue }
-                if contract_job(mut bodies, prog, ui, unit_names, r.name, dn, sites.context(dn)) is .Some(job) { jobs.push(job.clone()) }
-                continue
             }
             let own = match prof_k2_decode_own_body(prog.units, unit_names, dn, r.name, fmt) {
                 .Ok(body) => body
@@ -501,9 +506,6 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 }
             }
             defs.push(ProveDef { name: r.name.clone(), file, proved: def_proved, checked: def_checked, sites: move sites_out })
-        }
-        if contracts is .Some(opts) {
-            if contract_finish(jobs, bodies, sites, opts, mut contract_rep) is .Some(why) { return qv2_b2b_host_fault("proof: $why", fmt) }
         }
     }
     if contracts is .Some(_) { return render_contract_report(contract_rep, fmt) }

@@ -3,7 +3,7 @@ namespace blood.drive;
 
 test "proof parses its targets, solver and list switch" {
     let all = pa(["proof"])?
-    assert all.cmd is Command.Profile { req } && req.mode is .Contracts { targets, options } && targets == ["."] && options.solver == "z3" && !options.list
+    assert all.cmd is Command.Profile { req } && req.mode is .Contracts { targets, options } && targets == ["."] && options.solver == "" && !options.list
     let some = pa(["proof", "--list", "--solver", "/opt/z3", "a.blood", "app.f"])?
     assert some.cmd is Command.Profile { req } && req.mode is .Contracts { targets, options } && targets == ["a.blood", "app.f"] && options.solver == "/opt/z3" && options.list
     assert try { let _ = pa(["proof", "--solver", " ", "app.f"])?; false } catch { CliError.BadOperand { arg, .. } => arg == "--solver", _ => ? }
@@ -19,7 +19,7 @@ test "the contract report names the clause, the input and the reason" {
     assert std.json.decode<ContractReport>(render_contract_report(rep, .Json).text.trim())? == rep
 }
 
-test "proof --list finds each clause once, and a missing solver is an error" {
+test "proof --list finds each clause once, closures included, and a missing solver is an error" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-list")?
         let dir = std.sys.Fs.resolve(raw_dir)?
@@ -33,7 +33,7 @@ test "proof --list finds each clause once, and a missing solver is an error" {
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 97 }, "")?
         let ws = "$dir/ws"
         b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
-        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\npub fn half(n: u64) -> u64 ensures { r => r <= n } { n / 2 }\npub fn plain(n: u64) -> u64 { n }\n")
+        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\npub fn half(n: u64) -> u64 ensures { r => r <= n } { n / 2 }\npub fn plain(n: u64) -> u64 { n }\nfn apply(n: u64, f: |u64| -> u64) -> u64 { f(n) }\npub fn hidden(b: u64) -> u64 { apply(b, |n: u64| -> u64 { take(b, n) }) }\n")
         let runs: [(bool, u8); 2] = [(true, 0), (false, 2)]
         for (list, code) in runs {
             let options = ContractOptions { solver: "$dir/no-such-solver", list }
@@ -45,9 +45,11 @@ test "proof --list finds each clause once, and a missing solver is an error" {
             assert out.code == code
             if !list { assert out.text.contains("no-such-solver"); continue }
             let rep = std.json.decode<ContractReport>(out.text.trim())?
-            assert rep.unchecked == 2 && rep.defs.len() == 2
+            assert rep.unchecked == 3 && rep.defs.len() == 3
             assert rep.defs[0].name == "app.careless" && rep.defs[0].goals[0].callee == "app.take" && rep.defs[0].goals[0].line == 3
             assert rep.defs[1].name == "app.half" && rep.defs[1].goals[0].clause == "ensures"
+            // The call is in a closure, which is a unit of its own.
+            assert rep.defs[2].name == "app.hidden" && rep.defs[2].goals.len() == 1 && rep.defs[2].goals[0].callee == "app.take" && rep.defs[2].goals[0].line == 7
         }
     }
 }
