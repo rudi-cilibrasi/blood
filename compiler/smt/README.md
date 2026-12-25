@@ -9,13 +9,16 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
 
 ## Invariants and trust boundaries
 
-- **Advice, not a guard.** No check is removed, no proof is stored and no build reads a verdict.
+- **Advice, not a guard.** No check is removed and no build reads a verdict.
   `requires` and `ensures` stay runtime contracts. `compiler/prove` keeps its no-SMT rule and never
   depends on this package.
 - **Solvers race.** The first one installed gets each function's questions with a short limit, and the
   second gets what that leaves open. The rest goes to all of them at once: the first definite answer
   wins and the others are killed. So one wrong solver is enough for a wrong verdict. `--solver A,B`
   picks them.
+- **Settled answers are kept.** `proof_cache.blood` keeps a function's verdicts in the store, under
+  everything its solvers are told, the solvers themselves and the compiler. A question that ran out of
+  time is not kept. `BLOOD_NO_VERDICT_CACHE=1` asks everything again.
 - **A solver is a trusted outside program.** Blood ships none and `check`, `test` and `build` never
   start one. `--list` shows the clauses without a solver.
 - **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any

@@ -400,7 +400,7 @@ priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answers: Option
 }
 
 /// Puts every job to the solvers and adds the answers to `rep`. Returns why when that fails.
-priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: ImportSites, opts: ContractOptions, mut rep: ContractReport) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: ImportSites, opts: ContractOptions, cache: ProofCache, mut rep: ContractReport) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     let answers: Vec<Vec<blood.smt.Verdict>> = []
     if !opts.list && jobs.len() != 0 {
         let dir = try { blood.drive_core.scratch_work_dir("blood-proof")? } catch {
@@ -408,7 +408,7 @@ priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: I
         }
         defer { std.os.remove_all(dir) ?? () }
         match solver_find(opts.solver) {
-            .Ok(solvers) => match solver_answers(solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs()) {
+            .Ok(solvers) => match proof_answers(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs()) {
                 .Ok(all) => answers = all.clone()
                 .Err(why) => return .Some(why.clone())
             }

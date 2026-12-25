@@ -1,0 +1,91 @@
+/// The answers `blood proof` keeps, so a clause is put to the solvers again only when its question
+/// changes. The key holds everything the solvers are told about one function, which solvers they are,
+/// and the compiler that reads their answers. The function's name and place are left out, so moving
+/// it keeps its answers. Only settled questions are kept: one that ran out of time is asked again. `--frozen` reads without writing,
+/// and what [[k2_cache_env_ok]] refuses, such as `BLOOD_NO_VERDICT_CACHE=1`, does neither.
+namespace blood.drive;
+
+priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v1"
+
+/// The most functions one store keeps answers for. The latest run's come first.
+priv const PROOF_CACHE_MAX: u64 = 65536
+
+@derive(bind.Pack)
+priv struct ProofCacheRow { key: blood_core.ContentDigest, verdicts: Vec<blood.smt.Verdict> }
+
+/// Where a run of `compiler` keeps its answers; `file` is `None` for nowhere.
+priv struct ProofCache { file: Option<CheckoutFile>, write: bool, compiler: blood.Hash }
+
+priv fn proof_cache(db: str, frozen: bool, compiler: blood.Hash) -> ProofCache needs { std.os.Libc } {
+    let file: Option<CheckoutFile> = if db == "" || !k2_cache_env_ok() { .None }
+        else { .Some(CheckoutFile { path: "$db/k2-proof-answers", limit: blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD }) }
+    ProofCache { file, write: !frozen, compiler }
+}
+
+/// The rows kept so far: none when the file is missing or damaged.
+priv fn proof_cache_rows(cache: ProofCache) -> Vec<ProofCacheRow> needs { std.sys.Fs } {
+    let file = cache.file ?? return []
+    let raw = file.read() ?? return []
+    blood.store_v2.open_envelope<Vec<ProofCacheRow>>(PROOF_CACHE_TAG, raw.view_of()) ?? []
+}
+
+/// The part of every key that names the compiler and the solvers: a replaced or upgraded one
+/// answers anew. `None` when a solver can't be looked at, and then nothing is kept.
+priv fn proof_cache_tools(cache: ProofCache, solvers: Vec<Solver>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    bind.Pack.pack(cache.compiler, mut out.items)
+    for s in solvers {
+        let at = std.sys.Fs.stat(s.path) ?? return .None
+        bind.Pack.pack(s.path, mut out.items)
+        bind.Pack.pack(s.args, mut out.items)
+        bind.Pack.pack(at.len, mut out.items)
+        bind.Pack.pack(at.changed.ns, mut out.items)
+    }
+    .Some(out)
+}
+
+/// As [[solver_answers]], asking only what `cache` can't answer and keeping what gets settled.
+priv fn proof_answers(cache: ProofCache, solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { std.sys.Fs, std.sys.Process } {
+    let who: Option<Vec<u8>> = if cache.file is .Some(_) { proof_cache_tools(cache, solvers) } else { .None }
+    let .Some(base) = who else { return solver_answers(solvers, dir, encs, width) }
+    let rows = proof_cache_rows(cache)
+    let held: Map<blood_core.ContentDigest, u64> = Map.with_capacity(rows.len())
+    for i in 0..rows.len() { held.insert(rows[i].key, i) }
+    let keys: Vec<blood_core.ContentDigest> = []
+    let ask: Vec<u64> = []
+    for i in 0..encs.len() {
+        let raw = base.clone()
+        blood.smt.question(encs[i], mut raw)
+        keys.push(blood_core.digest(PROOF_CACHE_TAG, raw))
+        let usable = held.lookup(keys[i]) is .Some(at) && rows[at].verdicts.len() == encs[i].goals.len()
+        if !usable { ask.push(i) }
+    }
+    let fresh: Vec<Vec<blood.smt.Verdict>> = if ask.len() == 0 { [] } else {
+        match solver_answers(solvers, dir, [encs[i].clone() for i in ask], width) { .Ok(a) => a.clone(), .Err(why) => return .Err(why.clone()) }
+    }
+    let out: Vec<Vec<blood.smt.Verdict>> = []
+    let next = 0u64
+    for i in 0..encs.len() {
+        if next < ask.len() && ask[next] == i { out.push(fresh[next].clone()); next += 1 }
+        else if held.lookup(keys[i]) is .Some(at) { out.push(rows[at].verdicts.clone()) }
+    }
+    if cache.write && ask.len() != 0 { proof_cache_save(cache, keys, out, rows) }
+    .Ok(out)
+}
+
+/// Keeps the settled ones of `answers`, then the older `rows` while there is room. A failed write
+/// only costs asking again.
+priv fn proof_cache_save(cache: ProofCache, keys: Vec<blood_core.ContentDigest>, answers: Vec<Vec<blood.smt.Verdict>>, rows: Vec<ProofCacheRow>) needs { std.sys.Fs } {
+    let .Some(file) = cache.file else { return }
+    let seen: Set<blood_core.ContentDigest> = []
+    let keep: Vec<ProofCacheRow> = []
+    for i in 0..keys.len() {
+        let open = for v in answers[i] { if v is .Open { break true } } else { false }
+        if !open && seen.insert(keys[i]) { keep.push(ProofCacheRow { key: keys[i], verdicts: answers[i].clone() }) }
+    }
+    for r in rows {
+        if keep.len() >= PROOF_CACHE_MAX { break }
+        if seen.insert(r.key) { keep.push(ProofCacheRow { key: r.key, verdicts: r.verdicts.clone() }) }
+    }
+    let _ = file.save(blood.store_v2.envelope(PROOF_CACHE_TAG, blood_core.packed(keep).view_of()))
+}
