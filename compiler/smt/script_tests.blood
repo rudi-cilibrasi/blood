@@ -38,7 +38,7 @@ test "only the one error a missing model causes is excused" {
 }
 
 test "a script can ask about one goal" {
-    let one = script(st_enc([st_goal(.None), st_goal(.None)]), .Some(1))
+    let one = script(st_enc([st_goal(.None), st_goal(.None)]), [1])
     assert one.contains("@bad 1") && !one.contains("@bad 0")
 }
 
@@ -59,7 +59,7 @@ test "a goal the encoder gave up on is never sent" {
     let g = st_goal(.None)
     g.blocked = .Some("recursion")
     let enc = st_enc([g])
-    assert !script(enc, .None).contains("@bad 0")
+    assert !script(enc, []).contains("@bad 0")
     assert verdicts(enc, "@end\n")[0] is .Unknown { why } && why == "recursion"
 }
 
@@ -67,7 +67,7 @@ test "one question about every check answers for each of them" {
     let enc = st_enc([st_goal(.None), st_goal(.None)])
     enc.goals[1].bad = "t1"
     enc.goals[0].reach = "t2"
-    let all = script(enc, .None)
+    let all = script(enc, [])
     assert all.contains("(echo \"@all\")\n(push 1)\n(assert t2)\n(assert true)\n(check-sat)") && !all.contains("@reach")
     let yes = "@bad 0\nunsat\n@bad 1\nunsat\n@all\nsat\n@end\n"
     assert verdicts(enc, yes) == [.Proved, .Proved] && unreached(enc, yes) == []
@@ -86,11 +86,11 @@ test "a violation that folded away is not asked about, only whether the check is
     let g = st_goal(.None)
     g.bad = "false"
     let enc = st_enc([g])
-    assert !script(enc, .None).contains("@bad") && script(enc, .None).contains("@all")
+    assert !script(enc, []).contains("@bad") && script(enc, []).contains("@all")
     assert verdicts(enc, "@all\nsat\n@end\n")[0] is .Proved
     assert verdicts(enc, "@all\nunsat\n@end\n")[0] is .Open
     assert verdicts(enc, "")[0] is .Open
-    let one = script(enc, .Some(0))
+    let one = script(enc, [0])
     assert !one.contains("@bad") && one.contains("@reach 0")
     assert verdicts(enc, "@reach 0\nunsat\n@end\n")[0] is .Unreachable
 }

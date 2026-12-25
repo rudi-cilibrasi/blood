@@ -12,9 +12,10 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
 - **Advice, not a guard.** No check is removed, no proof is stored and no build reads a verdict.
   `requires` and `ensures` stay runtime contracts. `compiler/prove` keeps its no-SMT rule and never
   depends on this package.
-- **Solvers race.** The fastest one installed gets each function's questions with a short limit. What it
-  leaves open goes to all of them at once: the first definite answer wins and the rest are killed. So
-  one wrong solver is enough for a wrong verdict. `--solver A,B` picks them.
+- **Solvers race.** The first one installed gets each function's questions with a short limit, and the
+  second gets what that leaves open. The rest goes to all of them at once: the first definite answer
+  wins and the others are killed. So one wrong solver is enough for a wrong verdict. `--solver A,B`
+  picks them.
 - **A solver is a trusted outside program.** Blood ships none and `check`, `test` and `build` never
   start one. `--list` shows the clauses without a solver.
 - **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any

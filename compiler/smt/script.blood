@@ -32,14 +32,15 @@ priv fn ask_reach(i: u64, g: Goal) -> str { "(echo \"@reach $i\")\n(push 1)\n(as
 /// A script that asks, for each goal that can be asked, whether a violation is reachable, with the
 /// input that reaches it. A violation that folded to `false` needs no question. It then asks
 /// whether one input reaches every check: most functions have one, and it answers for all of them.
-/// [[unreached]] names the goals left when there is none. `only` asks about one goal alone.
-pub fn script(enc: Encoding, only: Option<u64>) -> str {
+/// [[unreached]] names the goals left when there is none.
+///
+/// With `only`, it asks about those goals alone, each with its own question about being reached.
+pub fn script(enc: Encoding, only: Vec<u64>) -> str {
     let out = ""
     let all = ""
-    for i in 0..enc.goals.len() {
+    for i in if only.len() == 0 { [i for i in 0..enc.goals.len()] } else { only.clone() } {
         let g = enc.goals[i]
         if g.blocked is .Some(_) { continue }
-        if only is .Some(o) && o != i { continue }
         if g.bad != "false" {
             out.push("(echo \"@bad $i\")\n(push 1)\n(assert ${g.bad})\n(check-sat)\n")
             let ask = ""
@@ -47,7 +48,7 @@ pub fn script(enc: Encoding, only: Option<u64>) -> str {
             if ask != "" { out.push("(get-value ($ask))\n") }
             out.push("(pop 1)\n")
         }
-        if only is .Some(_) { out.push(ask_reach(i, g)) } else { all.push("(assert ${g.reach})\n") }
+        if only.len() != 0 { out.push(ask_reach(i, g)) } else { all.push("(assert ${g.reach})\n") }
     }
     if all != "" { out.push("(echo \"@all\")\n(push 1)\n$all(check-sat)\n(pop 1)\n") }
     asking(enc, out)
