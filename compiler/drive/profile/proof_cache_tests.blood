@@ -1,0 +1,48 @@
+/// The answers `blood proof` keeps between runs, with a shell script standing in for the solver.
+namespace blood.drive;
+
+/// How often the solvers in `dir` have started once `e` is proved.
+priv fn pc_runs(dir: str, c: ProofCache, s: Solver, e: blood.smt.Encoding) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    assert proof_answers(c, [s.clone()], dir, [e.clone()], 2) is .Ok(all) && all.len() == 1 && all[0][0] is .Proved
+    std.text.from_utf8_lossy((std.sys.Fs.read("$dir/pids") ?? []).view_of()).lines().len()
+}
+
+test "a settled question is asked once, and again when anything it depends on changes" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-cache")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let good = sv_solver(dir, "good", SV_PROVED)
+        let compiler = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler }
+        let enc = sv_enc()
+        let first = pc_runs(dir, ProofCache { write: false, ..cache.clone() }, good, enc)
+        assert first == 1 && !std.sys.Fs.exists("$dir/answers")?
+        assert pc_runs(dir, cache, good, enc) == 2
+        assert pc_runs(dir, cache, good, enc) == 2
+        assert pc_runs(dir, ProofCache { write: false, ..cache.clone() }, good, enc) == 2
+        // A new input, another compiler and other solver flags are all new questions.
+        let input = blood.smt.Input { key: "n", sym: "n", bits: 64, signed: false, vague: false }
+        assert pc_runs(dir, cache, good, blood.smt.Encoding { inputs: [input], ..enc.clone() }) == 3
+        assert pc_runs(dir, ProofCache { compiler: blood.Hash { a: 9, b: 2, c: 3, d: 4 }, ..cache.clone() }, good, enc) == 4
+        assert pc_runs(dir, cache, Solver { args: ["--x"], ..good.clone() }, enc) == 5
+        // None of them pushed the first answer out, and a damaged file is only a miss.
+        assert pc_runs(dir, cache, good, enc) == 5
+        std.sys.Fs.write("$dir/answers", std.bytes.of_str("garbage"))?
+        assert pc_runs(dir, cache, good, enc) == 6
+    }
+}
+
+test "a question nobody answered in time is asked again" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-cache-open")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let cache = ProofCache { file: .Some(CheckoutFile { path: "$dir/answers", limit: 1000000 }), write: true, compiler: blood.zero_hash() }
+        // Silent until `$dir/ready` exists, so the solver itself stays the same.
+        let late = sv_solver(dir, "late", "if [ -e \"$dir/ready\" ]; then $SV_PROVED; fi")
+        assert proof_answers(cache, [late.clone()], dir, [sv_enc()], 2) is .Ok(all) && all[0][0] is .Open
+        b2b_put(dir, "ready", "")
+        assert proof_answers(cache, [late], dir, [sv_enc()], 2) is .Ok(again) && again[0][0] is .Proved
+    }
+}

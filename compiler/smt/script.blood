@@ -1,7 +1,7 @@
 /// The solver script for an [[Encoding]], and the verdicts read back from the solver's answer.
 namespace blood.smt;
 
-@derive(Eq)
+@derive(Eq, bind.Pack)
 pub enum Verdict {
     /// No input reaches the violation.
     Proved
@@ -167,6 +167,21 @@ priv fn reach_answer(i: u64, answer: str) -> str {
 pub fn unreached(enc: Encoding, answer: str) -> Vec<u64> {
     if complaint(answer) is .Some(_) { return [] }
     [i for i in 0..enc.goals.len() if enc.goals[i].blocked is .None && bad_answer(enc, i, answer) == "unsat" && reach_answer(i, answer) == ""]
+}
+
+/// Adds to `out` all that [[verdicts]] depends on besides the solvers: two encodings that add the
+/// same bytes have the same verdicts.
+pub fn question(enc: Encoding, mut out: Vec<u8>) {
+    bind.Pack.pack(enc.text, mut out.items)
+    bind.Pack.pack(enc.inputs, mut out.items)
+    bind.Pack.pack(enc.goals.len(), mut out.items)
+    for g in enc.goals {
+        bind.Pack.pack(g.known, mut out.items)
+        bind.Pack.pack(g.reach, mut out.items)
+        bind.Pack.pack(g.bad, mut out.items)
+        bind.Pack.pack(g.blocked, mut out.items)
+        bind.Pack.pack(g.inexact, mut out.items)
+    }
 }
 
 /// The verdict on every goal, [[Verdict.Open]] where the answer says nothing definite. An

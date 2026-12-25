@@ -519,7 +519,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let bodies = ContractBodies {}
             let jobs = try { contract_jobs(mut cs, link, wanted, mut bodies, sites, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             if prof_k2_read_text(mut text, mut disk, mut prof, mut lib, contract_declarers(jobs, bodies), mut sites, fmt) is .Some(error) { return error }
-            if contract_finish(jobs, bodies, sites, opts, mut contract_rep) is .Some(why) { return qv2_b2b_host_fault("proof: $why", fmt) }
+            if contract_finish(jobs, bodies, sites, opts, proof_cache(inv.db, inv.frozen, identity.image), mut contract_rep) is .Some(why) { return qv2_b2b_host_fault("proof: $why", fmt) }
             return render_contract_report(contract_rep, fmt)
         }
         for r in selected {

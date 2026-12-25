@@ -67,6 +67,7 @@ pub struct Put { i: u64, old: Val, now: Val }
 
 /// A solver variable that stands for part of the function's input.
 /// `names` are an enum's variants. A `vague` input can't appear in a counterexample.
+@derive(bind.Pack)
 pub struct Input { key: str, sym: str, bits: u64, signed: bool, vague: bool, names: Vec<str> = [] }
 
 pub enum GoalKind {
