@@ -7,8 +7,12 @@ namespace blood.drive;
 /// The solvers looked for when none are named, fastest first on the contracts in `std`.
 pub const SOLVERS: str = "yices-smt2,bitwuzla,z3,cvc5"
 
-/// Milliseconds one solver may spend on one function's questions before the race.
-priv const SOLVER_ALONE_MS: u64 = 1000
+/// Milliseconds the first solver may spend on one function's questions.
+priv const SOLVER_FIRST_MS: u64 = 1000
+
+/// Milliseconds the second may spend on what the first leaves open. It gets longer because racing
+/// a question costs every solver's time: at one second, `std` raced several that it settles in two.
+priv const SOLVER_SECOND_MS: u64 = 4000
 
 /// Milliseconds the race over one question may last.
 priv const SOLVER_RACE_MS: u64 = 5000
@@ -60,13 +64,13 @@ priv fn solver_command(s: Solver, script: str, limit_ms: u64) -> std.sys.Command
 /// One open question and the solvers still working on it.
 priv struct SolverRace { job: u64, goal: u64, lanes: Vec<std.sys.IoChild> }
 
-/// Runs `s` on `scripts` and returns what it printed for each.
-priv fn solver_alone(s: Solver, dir: str, kind: str, scripts: Vec<str>, width: u64) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+/// Runs `s` on `scripts`, each for up to `limit_ms`, and returns what it printed for each.
+priv fn solver_alone(s: Solver, dir: str, kind: str, scripts: Vec<str>, limit_ms: u64, width: u64) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
     let cmds: Vec<std.sys.Command> = []
     for i in 0..scripts.len() {
         let path = blood.drive_core.path_join_sep(dir, "$kind$i.smt2")
         try { std.sys.Fs.write(path, std.bytes.of_str(scripts[i]))? } catch { std.sys.IoError { .. } => return .Err("cannot write `$path`") }
-        cmds.push(solver_command(s, path, SOLVER_ALONE_MS))
+        cmds.push(solver_command(s, path, limit_ms))
     }
     let outs = try { std.sys.run_batch(cmds, width)? } catch { std.sys.IoError { .. } => return .Err("cannot run solver `${s.path}`") }
     .Ok([o.stdout.clone() for o in outs])
@@ -75,7 +79,7 @@ priv fn solver_alone(s: Solver, dir: str, kind: str, scripts: Vec<str>, width: u
 /// The verdicts for every goal of every encoding in `encs`, with at most `width` solvers running.
 /// `width` allows for memory: the caller passes `query_jobs`, which shrinks with free RAM.
 priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { std.sys.Fs, std.sys.Process } {
-    let answers = match solver_alone(solvers[0], dir, "goals", [blood.smt.script(e, []) for e in encs], width) { .Ok(a) => a.clone(), .Err(why) => return .Err(why.clone()) }
+    let answers = match solver_alone(solvers[0], dir, "goals", [blood.smt.script(e, []) for e in encs], SOLVER_FIRST_MS, width) { .Ok(a) => a.clone(), .Err(why) => return .Err(why.clone()) }
     // Few functions have checks that no single input reaches together: ask about those one by one.
     let again: Vec<u64> = []
     let scripts: Vec<str> = []
@@ -83,7 +87,7 @@ priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encod
         let goals = blood.smt.unreached(encs[i], answers[i])
         if goals.len() != 0 { again.push(i); scripts.push(blood.smt.reaches(encs[i], goals)) }
     }
-    match solver_alone(solvers[0], dir, "reach", scripts, width) {
+    match solver_alone(solvers[0], dir, "reach", scripts, SOLVER_FIRST_MS, width) {
         .Ok(more) => for k in 0..again.len() { answers[again[k]].push("\n"); answers[again[k]].push(more[k]) }
         .Err(why) => return .Err(why.clone())
     }
@@ -95,7 +99,7 @@ priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encod
             let goals = [g for g in 0..out[i].len() if out[i][g] is .Open]
             if goals.len() != 0 { open.push(i); rest.push(blood.smt.script(encs[i], goals)) }
         }
-        match solver_alone(solvers[1], dir, "open", rest, width) {
+        match solver_alone(solvers[1], dir, "open", rest, SOLVER_SECOND_MS, width) {
             .Ok(more) => for k in 0..open.len() {
                 let i = open[k]
                 let got = blood.smt.verdicts(encs[i], more[k])
