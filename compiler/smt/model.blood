@@ -36,8 +36,8 @@ pub struct Proc {
 /// `scalars` holds the bits of every `bool` and integer constant, by the hash a unit ref names.
 pub struct Program { procs: Vec<Proc>, scalars: Map<blood.Hash, u64> = Map.new() }
 
-/// A symbolic value. Terms are SMT-LIB text, always a literal or a defined name, so sharing a
-/// value never copies an expression.
+/// A symbolic value. Terms are SMT-LIB text, always a literal, a name or a negated name, so
+/// sharing a value never copies an expression.
 @derive(Eq)
 pub enum Val {
     Unit

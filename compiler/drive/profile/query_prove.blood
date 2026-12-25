@@ -437,6 +437,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             .Ok(value) => value
             .Err(error) => return error
         }
+        let all: Option<blood_core.Product> = if contracts is .Some(_) { contract_link_all(mut request, selected) } else { .None }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
         let cs = try {
             blood.query.QuerySession.inspect(move owner, request)?
@@ -461,14 +462,15 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             }
         }
         if contracts is .Some(opts) {
+            let .Some(link) = all else { return qv2_b2b_host_fault("proof: cannot link the functions to prove", fmt) }
             let wanted: Vec<ContractRoot> = []
             for r in selected {
                 let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }
                 let .Some(dn) = name_by_id.get_view(rid) else { continue }
-                if fn_set.contains(dn) { wanted.push(ContractRoot { product: r.product, name: r.name.clone(), def: dn.to_owned(), id: rid }) }
+                if fn_set.contains(dn) { wanted.push(ContractRoot { name: r.name.clone(), def: dn.to_owned(), id: rid }) }
             }
             let bodies = ContractBodies {}
-            let jobs = try { contract_jobs(mut cs, wanted, mut bodies, sites, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
+            let jobs = try { contract_jobs(mut cs, link, wanted, mut bodies, sites, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             if contract_finish(jobs, bodies, sites, opts, mut contract_rep) is .Some(why) { return qv2_b2b_host_fault("proof: $why", fmt) }
             return render_contract_report(contract_rep, fmt)
         }

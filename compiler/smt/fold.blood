@@ -1,0 +1,229 @@
+/// Simplifies terms as they are named, and drops the ones no question needs. Most of what the
+/// walk emits is settled by constants, and a solver would read it all again for every question.
+///
+/// Every rule keeps the term's value for all inputs, so no verdict can hang on one.
+namespace blood.smt;
+
+/// The value and width of a literal `(_ bvN W)` of at most 64 bits.
+priv fn fold_literal(t: str) -> Option<(u64, u64)> {
+    if !t.starts_with("(_ bv") { return .None }
+    let at: u64 = 5
+    let nums: (u64, u64) = (0, 0)
+    while at < t.len() && t.byte(at) != ' ' { nums.0 = nums.0.wrapping_mul(10).wrapping_add((t.byte(at) - '0').to_u64()); at += 1 }
+    at += 1
+    while at < t.len() && t.byte(at) != ')' { nums.1 = nums.1 * 10 + (t.byte(at) - '0').to_u64(); at += 1 }
+    if nums.1 == 0 || nums.1 > 64 { .None } else { .Some(nums) }
+}
+
+priv fn fold_truth(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// Whether one term is plainly the other's negation.
+priv fn fold_opposite(a: str, b: str) -> bool {
+    (a.starts_with("(not ") && a[5..a.len() - 1] == b) || (b.starts_with("(not ") && b[5..b.len() - 1] == a)
+}
+
+/// `a op b` for literals of `bits` bits, where the rules below know `op`.
+priv fn fold_values(op: str, a: u64, b: u64, bits: u64) -> Option<str> {
+    let mask: u64 = if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+    // Flipping the sign bit orders signed values as unsigned ones.
+    let flip: u64 = 1u64 << (bits - 1)
+    match op {
+        "=" => .Some(fold_truth(a == b))
+        "bvult" => .Some(fold_truth(a < b))
+        "bvule" => .Some(fold_truth(a <= b))
+        "bvugt" => .Some(fold_truth(a > b))
+        "bvuge" => .Some(fold_truth(a >= b))
+        "bvslt" => .Some(fold_truth((a ^ flip) < (b ^ flip)))
+        "bvsle" => .Some(fold_truth((a ^ flip) <= (b ^ flip)))
+        "bvsgt" => .Some(fold_truth((a ^ flip) > (b ^ flip)))
+        "bvsge" => .Some(fold_truth((a ^ flip) >= (b ^ flip)))
+        "bvadd" => .Some(bv(a.wrapping_add(b) & mask, bits))
+        "bvsub" => .Some(bv(a.wrapping_sub(b) & mask, bits))
+        "bvmul" => .Some(bv(a.wrapping_mul(b) & mask, bits))
+        "bvand" => .Some(bv(a & b, bits))
+        "bvor" => .Some(bv(a | b, bits))
+        "bvxor" => .Some(bv(a ^ b, bits))
+        _ => .None
+    }
+}
+
+/// `a op b` when the two are the same term, or one of them is zero.
+priv fn fold_same_or_zero(op: str, a: str, b: str) -> Option<str> {
+    if a == b {
+        match op {
+            "bvule" | "bvuge" | "bvsle" | "bvsge" => return .Some("true")
+            "bvult" | "bvugt" | "bvslt" | "bvsgt" => return .Some("false")
+            "bvand" | "bvor" => return .Some(a.clone())
+            _ => ()
+        }
+    }
+    if fold_literal(b) is .Some((0, _)) {
+        match op {
+            "bvadd" | "bvsub" | "bvor" | "bvxor" | "bvshl" | "bvlshr" | "bvashr" => return .Some(a.clone())
+            "bvand" | "bvmul" => return .Some(b.clone())
+            "bvult" => return .Some("false")
+            "bvuge" => return .Some("true")
+            _ => ()
+        }
+    }
+    if op == "bvmul" {
+        if fold_literal(a) is .Some((1, _)) { return .Some(b.clone()) }
+        if fold_literal(b) is .Some((1, _)) { return .Some(a.clone()) }
+    }
+    if fold_literal(a) is .Some((0, _)) {
+        match op {
+            "bvadd" | "bvor" | "bvxor" => return .Some(b.clone())
+            "bvand" | "bvmul" => return .Some(a.clone())
+            "bvule" => return .Some("true")
+            "bvugt" => return .Some("false")
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// `(op a b)` for terms already folded, when a rule settles it.
+priv fn fold_pair(op: str, a: str, b: str) -> Option<str> {
+    if op == "and" || op == "or" {
+        let (unit, zero) = if op == "and" { ("true", "false") } else { ("false", "true") }
+        if a == zero || b == zero || fold_opposite(a, b) { return .Some(zero.clone()) }
+        if a == unit || a == b { return .Some(b.clone()) }
+        if b == unit { return .Some(a.clone()) }
+        return .None
+    }
+    if op == "=" || op == "xor" {
+        // On truth values these are the other or its negation.
+        let same = op == "="
+        if a == b { return .Some(fold_truth(same)) }
+        if a == "true" { return .Some(if same { b.clone() } else { negate(b) }) }
+        if b == "true" { return .Some(if same { a.clone() } else { negate(a) }) }
+        if a == "false" { return .Some(if same { negate(b) } else { b.clone() }) }
+        if b == "false" { return .Some(if same { negate(a) } else { a.clone() }) }
+    }
+    if fold_literal(a) is .Some((x, bits)) && fold_literal(b) is .Some((y, _)) {
+        if fold_values(op, x, y, bits) is .Some(v) { return .Some(v) }
+    }
+    fold_same_or_zero(op, a, b)
+}
+
+/// `(ite c x y)` for terms already folded, when a rule settles it.
+priv fn fold_choice(c: str, x: str, y: str) -> Option<str> {
+    if c == "true" || x == y { return .Some(x.clone()) }
+    if c == "false" { return .Some(y.clone()) }
+    let other = negate(c)
+    if x == "true" { return .Some(fold_pair("or", c, y) ?? "(or $c $y)") }
+    if x == "false" { return .Some(fold_pair("and", other, y) ?? "(and $other $y)") }
+    if y == "true" { return .Some(fold_pair("or", other, x) ?? "(or $other $x)") }
+    if y == "false" { return .Some(fold_pair("and", c, x) ?? "(and $c $x)") }
+    .None
+}
+
+/// The term `parts` spell, its operator first and its operands already folded. An operator with
+/// no rule stays as it is.
+priv fn fold_step(parts: Vec<str>) -> str {
+    let op = parts[0]
+    if parts.len() == 2 {
+        if op == "not" { return negate(parts[1]) }
+        if op.starts_with("(_ zero_extend ") && fold_literal(parts[1]) is .Some((n, bits)) {
+            let more = std.num.parse_u64(op[15..op.len() - 1]) ?? 64
+            if more <= 64 && bits + more <= 64 { return bv(n, bits + more) }
+        }
+    }
+    if parts.len() == 3 && fold_pair(op, parts[1], parts[2]) is .Some(v) { return v }
+    if parts.len() == 4 && op == "ite" && fold_choice(parts[1], parts[2], parts[3]) is .Some(v) { return v }
+    let out = "("
+    for i in 0..parts.len() {
+        if i != 0 { out.push(" ") }
+        out.push(parts[i])
+    }
+    out.push(")")
+    out
+}
+
+/// A term equal to `t` for every input. One pass: by the `)` that ends a term, everything in it
+/// is folded.
+priv fn fold(t: str) -> str {
+    // Finished parts, and where in them each open term starts.
+    let done: Vec<str> = Vec.with_capacity(8)
+    let opens: Vec<u64> = Vec.with_capacity(4)
+    let at: u64 = 0
+    while at < t.len() {
+        let c = t.byte(at)
+        if c == ' ' { at += 1; continue }
+        if c == ')' {
+            at += 1
+            let from = (try opens.pop()).ok() ?? return t.clone()
+            let parts = [done[i].clone() for i in from..done.len()]
+            done.truncate(from)
+            done.push(fold_step(parts))
+            continue
+        }
+        // `(_ bv7 8)` and `(_ extract 7 0)` are one part each.
+        let whole = c == '(' && at + 1 < t.len() && t.byte(at + 1) == '_'
+        if c == '(' && !whole { opens.push(done.len()); at += 1; continue }
+        let start = at
+        while at < t.len() && (if whole { t.byte(at) != ')' } else { t.byte(at) != ' ' && t.byte(at) != ')' }) { at += 1 }
+        if whole { at += 1 }
+        done.push(t[start..at].clone())
+    }
+    if done.len() == 1 { done[0].clone() } else { t.clone() }
+}
+
+/// Which of the numbered names `t0`, `u1`, `i2`... something needs.
+priv struct Needs { terms: Set<u64> = Set.new(), inputs: Set<u64> = Set.new() }
+
+/// The kind and number of the numbered name `s`, such as `('t', 12)`.
+priv fn name_number(s: str) -> Option<(u8, u64)> {
+    if s.len() < 2 { return .None }
+    let kind = s.byte(0)
+    if !(kind == 't' || kind == 'u' || kind == 'i') { return .None }
+    let n: u64 = 0
+    for k in 1..s.len() {
+        let c = s.byte(k)
+        if c < '0' || c > '9' { return .None }
+        n = n.wrapping_mul(10).wrapping_add((c - '0').to_u64())
+    }
+    .Some((kind, n))
+}
+
+/// Adds every name in `text[from..to]`.
+priv fn needs_note(mut needs: Needs, text: str, from: u64, to: u64) {
+    let at = from
+    while at < to {
+        while at < to && !is_name_byte(text.byte(at)) { at += 1 }
+        let start = at
+        while at < to && is_name_byte(text.byte(at)) { at += 1 }
+        if name_number(text[start..at]) is .Some((kind, n)) { let _ = if kind == 'i' { needs.inputs.insert(n) } else { needs.terms.insert(n) } }
+    }
+}
+
+/// The lines of `text` that `questions` depend on, in order. Every `assert` stays, since it
+/// narrows the inputs. A name is always defined before its first use, so one pass backwards
+/// finds them all.
+priv fn sliced(text: str, questions: str) -> str {
+    let needs = Needs {}
+    needs_note(mut needs, questions, 0, questions.len())
+    let keep: Vec<(u64, u64)> = []
+    let end = text.len()
+    while end > 0 {
+        let start = end - 1
+        while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+        let line = text[start..end]
+        // `(define-fun NAME ...` and `(declare-const NAME ...`: anything else is an `assert`.
+        let name: u64 = if line.starts_with("(define-fun ") { 12 } else if line.starts_with("(declare-const ") { 15 } else { 0 }
+        let wanted = true
+        if name != 0 {
+            let stop = name
+            while line.byte(stop) != ' ' { stop += 1 }
+            if name_number(line[name..stop]) is .Some((kind, n)) { wanted = if kind == 'i' { needs.inputs.contains(n) } else { needs.terms.contains(n) } }
+        }
+        if wanted {
+            needs_note(mut needs, text, start + name, end)
+            keep.push((start, end))
+        }
+        end = start
+    }
+    let out = ""
+    for k in 0..keep.len() { let (a, b) = keep[keep.len() - 1 - k]; out.push(text[a..b]) }
+    out
+}

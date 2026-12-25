@@ -1,0 +1,74 @@
+/// Every rewrite against the plain evaluator of `encode_tests`, on every value of a small width.
+namespace blood.smt;
+
+/// The value of `t` where `i0` and `i1` are 3-bit numbers and `t0` and `t1` truth values.
+priv fn ft_value(t: str, x: u64, y: u64) -> Sv {
+    let e = Eval { env: Map.new(), toks: ev_tokens(t), at: 0 }
+    e.env.insert("i0", .N { n: x, bits: 3 })
+    e.env.insert("i1", .N { n: y, bits: 3 })
+    e.env.insert("t0", .B { v: x & 1 == 1 })
+    e.env.insert("t1", .B { v: y & 1 == 1 })
+    ev_term(mut e)
+}
+
+priv fn ft_same(a: Sv, b: Sv) -> bool {
+    match (a, b) {
+        (.B { v: x }, .B { v: y }) => x == y
+        (.N { n: x, bits: w }, .N { n: y, bits: v }) => x == y && w == v
+        _ => false
+    }
+}
+
+/// Whether folding `t` keeps its value for every `i0` and `i1`.
+priv fn ft_keeps(t: str) -> bool {
+    let f = fold(t)
+    for x in 0u64..8 { for y in 0u64..8 { if !ft_same(ft_value(t, x, y), ft_value(f, x, y)) { return false } } }
+    true
+}
+
+test "folding never changes what a bit-vector term is worth" {
+    let atoms: Vec<str> = ["i0", "i1"]
+    for n in 0u64..8 { atoms.push(bv(n, 3)) }
+    let wrong: Vec<str> = []
+    for op in ["=", "bvult", "bvule", "bvugt", "bvuge", "bvslt", "bvsle", "bvsgt", "bvsge", "bvadd", "bvsub", "bvmul", "bvand", "bvor", "bvxor", "bvshl", "bvlshr", "bvashr", "bvudiv", "bvurem", "bvsdiv", "bvsrem"] {
+        for a in atoms { for b in atoms {
+            let t = "($op $a $b)"
+            if !ft_keeps(t) { wrong.push(t) }
+        } }
+    }
+    for a in atoms {
+        for t in ["(bvnot $a)", "((_ zero_extend 2) $a)", "((_ sign_extend 2) $a)", "((_ extract 1 0) $a)", "(ite t0 $a i1)", "(ite t0 i0 $a)", "(ite true $a i1)", "(ite false i0 $a)"] {
+            if !ft_keeps(t) { wrong.push(t.clone()) }
+        }
+    }
+    assert wrong == []
+}
+
+test "folding never changes what a truth value is worth" {
+    let atoms: Vec<str> = ["true", "false", "t0", "t1", "(not t0)", "(not t1)", "(and t0 t1)", "(not (or t0 t1))"]
+    let wrong: Vec<str> = []
+    for a in atoms { for b in atoms {
+        for t in ["(and $a $b)", "(or $a $b)", "(= $a $b)", "(xor $a $b)", "(not $a)"] { if !ft_keeps(t) { wrong.push(t.clone()) } }
+        for c in atoms { if !ft_keeps("(ite $a $b $c)") { wrong.push("(ite $a $b $c)") } }
+    } }
+    assert wrong == []
+}
+
+test "what constants settle folds away" {
+    assert fold("(bvule (_ bv0 64) i0)") == "true"
+    assert fold("(bvsub i0 (_ bv0 64))") == "i0"
+    assert fold("(ite t0 false true)") == "(not t0)"
+    assert fold("(and t0 (not t0))") == "false"
+    assert fold("(bvadd (_ bv18446744073709551615 64) (_ bv2 64))") == "(_ bv1 64)"
+    assert fold("(bvslt (_ bv128 8) (_ bv0 8))") == "true"
+    assert fold("((_ zero_extend 56) (_ bv7 8))") == "(_ bv7 64)"
+    // Too wide for a machine word, so it stays.
+    assert fold("((_ zero_extend 64) (_ bv7 64))") == "((_ zero_extend 64) (_ bv7 64))"
+}
+
+test "a script keeps only what its questions depend on" {
+    let text = "(declare-const i0 Bool)\n(declare-const i1 Bool)\n(define-fun t2 () Bool (not i0))\n(define-fun t3 () Bool (not i1))\n(declare-const u12 Bool)\n(define-fun t4 () Bool (and t2 u12))\n"
+    assert sliced(text, "(assert t4)\n") == "(declare-const i0 Bool)\n(define-fun t2 () Bool (not i0))\n(declare-const u12 Bool)\n(define-fun t4 () Bool (and t2 u12))\n"
+    // `t1` is not part of `t12`, and an assumption about an input always stays, with the input.
+    assert sliced("(declare-const i7 Bool)\n(assert i7)\n(define-fun t1 () Bool i7)\n", "(assert t12)\n") == "(declare-const i7 Bool)\n(assert i7)\n"
+}

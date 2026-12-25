@@ -72,8 +72,13 @@ priv fn taint_of(ex: Ex, expr: str) -> Option<str> {
     .None
 }
 
-/// Names `expr`, carrying its inexactness along.
-priv fn define(mut ex: Ex, sort: str, expr: str) -> str {
+/// Whether `t` is short enough to repeat wherever it is used: a literal, a name or a negated name.
+priv fn is_plain(t: str) -> bool { !t.starts_with("(") || t.starts_with("(_ ") || (t.starts_with("(not ") && t.byte(5) != '(') }
+
+/// Names the simplified `expr`, carrying its inexactness along. One that is plain needs no name.
+priv fn define(mut ex: Ex, sort: str, whole: str) -> str {
+    let expr = fold(whole)
+    if is_plain(expr) { return expr }
     let name = "t${ex.next}"
     ex.next += 1
     ex.text.push("(define-fun $name () $sort $expr)\n")
@@ -93,12 +98,12 @@ priv fn fresh(mut ex: Ex, sort: str, why: str) -> str {
 }
 
 priv fn both(mut ex: Ex, a: str, b: str) -> str {
-    if a == "true" { return b.clone() }
-    if b == "true" { return a.clone() }
     define_bool(mut ex, "(and $a $b)")
 }
 
-priv fn negate(t: str) -> str { if t == "true" { "false" } else if t == "false" { "true" } else { "(not $t)" } }
+priv fn negate(t: str) -> str {
+    if t == "true" { "false" } else if t == "false" { "true" } else if t.starts_with("(not ") { t[5..t.len() - 1].clone() } else { "(not $t)" }
+}
 
 // --- inputs ---
 
@@ -534,6 +539,15 @@ priv fn is_sequence(pr: Proc, place: compiler.BirPlace) -> bool {
 
 /// The path condition under which `a op b` keeps its exact mathematical value.
 priv fn fits(mut ex: Ex, op: str, a: str, b: str, bits: u64, signed: bool) -> str {
+    // Nothing overflows when an operand leaves the other as it is.
+    let (la, lb) = (fold_literal(a), fold_literal(b))
+    let idle = match op {
+        "bvadd" => la is .Some((0, _)) || lb is .Some((0, _))
+        "bvsub" => lb is .Some((0, _))
+        "bvmul" => la is .Some((0 | 1, _)) || lb is .Some((0 | 1, _))
+        _ => false
+    }
+    if idle { return "true" }
     let more = if op == "bvmul" { bits } else { 1 }
     let ext = if signed { "sign_extend" } else { "zero_extend" }
     let wide = "($op ((_ $ext $more) $a) ((_ $ext $more) $b))"
@@ -923,6 +937,8 @@ priv fn run(mut ex: Ex, p: Program, at: u64, move args: Vec<Val>, pc: str, move 
             // A back edge adds nothing: its header already forgot whatever this turn changed.
             if pos[t.to_u64()] <= pos[b] { continue }
             let next = both(mut ex, st.pc, cond)
+            // No input takes this way. Only a check that is reported needs to be seen to say so.
+            if next == "false" && !top && !clause && !clauses[t.to_u64()] { continue }
             ways[t.to_u64()].push(Way { state: State { slots: st.slots.clone(), pc: next }, from: st.pc.clone() })
         }
     }
