@@ -13,11 +13,11 @@ pub struct ContractOptions {
 }
 
 /// One part of an input, such as `cents` or `xs.len()`, and its value.
-@derive(std.Eq, std.Show, std.Json)
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractInput { name: str, value: str }
 
 /// One contract clause at one place, and what is known about it.
-@derive(std.Eq, std.Show, std.Json)
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractGoal {
     file: str
     line: u64
@@ -37,12 +37,12 @@ pub struct ContractGoal {
     inputs: Vec<ContractInput> = []
 }
 
-@derive(std.Eq, std.Show, std.Json)
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractDef { name: str, file: str, goals: Vec<ContractGoal> }
 
 /// `blood proof`'s answer. `skipped` counts functions with no closed body: generic, intrinsic, or
 /// needing services nobody provides.
-@derive(std.Eq, std.Show, std.Json)
+@derive(std.Eq, std.Show, std.Json, bind.Pack)
 pub struct ContractReport {
     schema_version: u64 = 1
     ok: bool
@@ -413,20 +413,21 @@ priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answers: Option
     ContractDef { name: job.name.clone(), file, goals: move out }
 }
 
-/// Puts every job to the solvers and adds the answers to `rep`. Returns why when that fails.
-priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: ImportSites, opts: ContractOptions, cache: ProofCache, mut rep: ContractReport) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+/// Puts every job to the solvers and adds the answers to `rep`. Returns whether all of them were
+/// settled, or why it failed.
+priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: ImportSites, opts: ContractOptions, cache: ProofCache, mut rep: ContractReport) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     let answers: Vec<Vec<blood.smt.Verdict>> = []
     if !opts.list && jobs.len() != 0 {
         let dir = try { blood.drive_core.scratch_work_dir("blood-proof")? } catch {
-            blood.drive_core.IoFailed { path, .. } => return .Some("cannot create a scratch directory under `$path`")
+            blood.drive_core.IoFailed { path, .. } => return .Err("cannot create a scratch directory under `$path`")
         }
         defer { std.os.remove_all(dir) ?? () }
         match solver_find(opts.solver) {
             .Ok(solvers) => match proof_answers(cache, solvers, dir, [j.enc.clone() for j in jobs], blood.drive_core.query_jobs()) {
                 .Ok(all) => answers = all.clone()
-                .Err(why) => return .Some(why.clone())
+                .Err(why) => return .Err(why.clone())
             }
-            .Err(why) => return .Some(why.clone())
+            .Err(why) => return .Err(why.clone())
         }
     }
     for i in 0..jobs.len() {
@@ -440,7 +441,7 @@ priv fn contract_finish(jobs: Vec<ContractJob>, bodies: ContractBodies, sites: I
         } else { rep.defs.push(move d) }
     }
     rep.ok = rep.refuted == 0
-    .None
+    .Ok(for a in answers { if !proof_settled(a) { break false } } else { true })
 }
 
 priv fn contract_tally(mut rep: ContractReport, d: ContractDef) {

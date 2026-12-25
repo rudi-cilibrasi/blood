@@ -18,7 +18,9 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
   picks them.
 - **Settled answers are kept.** `proof_cache.blood` keeps a function's verdicts in the store, under
   everything its solvers are told, the solvers themselves and the compiler. A question that ran out of
-  time is not kept. `BLOOD_NO_VERDICT_CACHE=1` asks everything again.
+  time is not kept. A finished report is kept whole, under the sources, library, settings and targets
+  it was made from, so repeating an unchanged run reads no function. `BLOOD_NO_VERDICT_CACHE=1` asks
+  everything again.
 - **A solver is a trusted outside program.** Blood ships none and `check`, `test` and `build` never
   start one. `--list` shows the clauses without a solver.
 - **Unknown code only adds behaviours.** Whatever the encoder does not follow (`Val.Lost`) can take any
