@@ -59,17 +59,34 @@ priv fn solver_command(s: Solver, script: str, limit_ms: u64) -> std.sys.Command
 /// One open question and the solvers still working on it.
 priv struct SolverRace { job: u64, goal: u64, lanes: Vec<std.sys.IoChild> }
 
+/// Runs the first solver on `scripts` and returns what it printed for each.
+priv fn solver_first(s: Solver, dir: str, kind: str, scripts: Vec<str>, width: u64) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0..scripts.len() {
+        let path = blood.drive_core.path_join_sep(dir, "$kind$i.smt2")
+        try { std.sys.Fs.write(path, std.bytes.of_str(scripts[i]))? } catch { std.sys.IoError { .. } => return .Err("cannot write `$path`") }
+        cmds.push(solver_command(s, path, SOLVER_FIRST_MS))
+    }
+    let outs = try { std.sys.run_batch(cmds, width)? } catch { std.sys.IoError { .. } => return .Err("cannot run solver `${s.path}`") }
+    .Ok([o.stdout.clone() for o in outs])
+}
+
 /// The verdicts for every goal of every encoding in `encs`, with at most `width` solvers running.
 /// `width` allows for memory: the caller passes `query_jobs`, which shrinks with free RAM.
 priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { std.sys.Fs, std.sys.Process } {
-    let cmds: Vec<std.sys.Command> = []
+    let answers = match solver_first(solvers[0], dir, "goals", [blood.smt.script(e, .None) for e in encs], width) { .Ok(a) => a.clone(), .Err(why) => return .Err(why.clone()) }
+    // Few functions have checks that no single input reaches together: ask about those one by one.
+    let again: Vec<u64> = []
+    let scripts: Vec<str> = []
     for i in 0..encs.len() {
-        let path = blood.drive_core.path_join_sep(dir, "goals$i.smt2")
-        try { std.sys.Fs.write(path, std.bytes.of_str(blood.smt.script(encs[i], .None)))? } catch { std.sys.IoError { .. } => return .Err("cannot write `$path`") }
-        cmds.push(solver_command(solvers[0], path, SOLVER_FIRST_MS))
+        let goals = blood.smt.unreached(encs[i], answers[i])
+        if goals.len() != 0 { again.push(i); scripts.push(blood.smt.reaches(encs[i], goals)) }
     }
-    let outs = try { std.sys.run_batch(cmds, width)? } catch { std.sys.IoError { .. } => return .Err("cannot run solver `${solvers[0].path}`") }
-    let out: Vec<Vec<blood.smt.Verdict>> = [blood.smt.verdicts(encs[i], outs[i].stdout) for i in 0..encs.len()]
+    match solver_first(solvers[0], dir, "reach", scripts, width) {
+        .Ok(more) => for k in 0..again.len() { answers[again[k]].push("\n"); answers[again[k]].push(more[k]) }
+        .Err(why) => return .Err(why.clone())
+    }
+    let out: Vec<Vec<blood.smt.Verdict>> = [blood.smt.verdicts(encs[i], answers[i]) for i in 0..encs.len()]
     let left: Vec<(u64, u64)> = []
     for i in 0..out.len() { for g in 0..out[i].len() { if out[i][g] is .Open { left.push((i, g)) } } }
     match solver_races(solvers, dir, encs, left, width, mut out) { .Some(why) => .Err(why.clone()), .None => .Ok(out) }
