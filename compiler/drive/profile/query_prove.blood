@@ -461,7 +461,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
                 def_by_hash.insert(blood.DefSubject.id(blood.DefSubject.Definition { hi: e.id.hi, lo: e.id.lo }), e.name.clone())
             }
         }
-        if contracts is .Some(opts) && all is .Some(link) {
+        if contracts is .Some(opts) {
+            let .Some(link) = all else { return qv2_b2b_host_fault("proof: cannot link the functions to prove", fmt) }
             let wanted: Vec<ContractRoot> = []
             for r in selected {
                 let .Some(rid) = blood.query.QuerySession.member_id(r.product) else { continue }

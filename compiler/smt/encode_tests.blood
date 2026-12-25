@@ -58,6 +58,7 @@ priv fn ev_term(mut e: Eval) -> Sv {
     if op == "ite" { return if ev_true(args[0]) { args[1] } else { args[2] } }
     if op == "not" { return .B { v: !ev_true(args[0]) } }
     if op == "and" { return .B { v: ev_true(args[0]) && ev_true(args[1]) } }
+    if op == "xor" { return .B { v: ev_true(args[0]) != ev_true(args[1]) } }
     if op == "or" { return .B { v: ev_true(args[0]) || ev_true(args[1]) } }
     let (a, bits) = ev_bits(args[0])
     let mask = ev_mask(bits)
