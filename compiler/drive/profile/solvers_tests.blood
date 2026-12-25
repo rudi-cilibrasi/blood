@@ -26,14 +26,27 @@ test "the first definite answer wins and every other solver is killed" {
         let took_ms = (std.rt.monotonic_ns() - start) / 1000000
         assert out is .Ok(all) && all.len() == 2 && all[0][0] is .Proved && all[1][0] is .Proved
         // Waiting the slow one out would take the first limit and then the race's as well.
-        assert took_ms < SOLVER_FIRST_MS + SOLVER_RACE_MS
+        assert took_ms < SOLVER_ALONE_MS + SOLVER_RACE_MS
         let pids = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/pids")?.view_of())
-        // Two first tries, and a race of three for each question.
+        // Two tries alone, and a race of three for each question.
         assert pids.lines().len() >= 4
         for line in pids.lines() {
             let pid = std.num.parse_u64(line.trim())?
             assert try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { .. } => true }
         }
+    }
+}
+
+test "what the second solver settles is never raced" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "solver-second")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let mute = sv_solver(dir, "mute", "exit 0")
+        let good = sv_solver(dir, "good", SV_PROVED)
+        let idle = sv_solver(dir, "idle", "touch \"$dir/raced\"")
+        assert solver_answers([mute, good, idle], dir, [sv_enc()], 4) is .Ok(all) && all[0][0] is .Proved
+        assert !std.sys.Fs.exists("$dir/raced")?
     }
 }
 

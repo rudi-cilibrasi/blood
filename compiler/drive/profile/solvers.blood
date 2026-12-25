@@ -1,13 +1,14 @@
 /// Runs the SMT solvers behind `blood proof`. The first solver gets every question with a short
-/// limit, since most take milliseconds and one process per function is cheapest. What it leaves
-/// open goes to all of them at once: the first definite answer wins and the rest are killed.
+/// limit, since most take milliseconds and one process per function is cheapest. The second gets
+/// what that leaves open, which it usually settles fast. The rest goes to all of them at once: the
+/// first definite answer wins and the others are killed.
 namespace blood.drive;
 
 /// The solvers looked for when none are named, fastest first on the contracts in `std`.
 pub const SOLVERS: str = "yices-smt2,bitwuzla,z3,cvc5"
 
-/// Milliseconds the first solver may spend on all of one function's questions.
-priv const SOLVER_FIRST_MS: u64 = 1000
+/// Milliseconds one solver may spend on one function's questions before the race.
+priv const SOLVER_ALONE_MS: u64 = 1000
 
 /// Milliseconds the race over one question may last.
 priv const SOLVER_RACE_MS: u64 = 5000
@@ -59,13 +60,13 @@ priv fn solver_command(s: Solver, script: str, limit_ms: u64) -> std.sys.Command
 /// One open question and the solvers still working on it.
 priv struct SolverRace { job: u64, goal: u64, lanes: Vec<std.sys.IoChild> }
 
-/// Runs the first solver on `scripts` and returns what it printed for each.
-priv fn solver_first(s: Solver, dir: str, kind: str, scripts: Vec<str>, width: u64) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+/// Runs `s` on `scripts` and returns what it printed for each.
+priv fn solver_alone(s: Solver, dir: str, kind: str, scripts: Vec<str>, width: u64) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
     let cmds: Vec<std.sys.Command> = []
     for i in 0..scripts.len() {
         let path = blood.drive_core.path_join_sep(dir, "$kind$i.smt2")
         try { std.sys.Fs.write(path, std.bytes.of_str(scripts[i]))? } catch { std.sys.IoError { .. } => return .Err("cannot write `$path`") }
-        cmds.push(solver_command(s, path, SOLVER_FIRST_MS))
+        cmds.push(solver_command(s, path, SOLVER_ALONE_MS))
     }
     let outs = try { std.sys.run_batch(cmds, width)? } catch { std.sys.IoError { .. } => return .Err("cannot run solver `${s.path}`") }
     .Ok([o.stdout.clone() for o in outs])
@@ -74,7 +75,7 @@ priv fn solver_first(s: Solver, dir: str, kind: str, scripts: Vec<str>, width: u
 /// The verdicts for every goal of every encoding in `encs`, with at most `width` solvers running.
 /// `width` allows for memory: the caller passes `query_jobs`, which shrinks with free RAM.
 priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encoding>, width: u64) -> Result<Vec<Vec<blood.smt.Verdict>>, str> needs { std.sys.Fs, std.sys.Process } {
-    let answers = match solver_first(solvers[0], dir, "goals", [blood.smt.script(e, .None) for e in encs], width) { .Ok(a) => a.clone(), .Err(why) => return .Err(why.clone()) }
+    let answers = match solver_alone(solvers[0], dir, "goals", [blood.smt.script(e, []) for e in encs], width) { .Ok(a) => a.clone(), .Err(why) => return .Err(why.clone()) }
     // Few functions have checks that no single input reaches together: ask about those one by one.
     let again: Vec<u64> = []
     let scripts: Vec<str> = []
@@ -82,11 +83,27 @@ priv fn solver_answers(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encod
         let goals = blood.smt.unreached(encs[i], answers[i])
         if goals.len() != 0 { again.push(i); scripts.push(blood.smt.reaches(encs[i], goals)) }
     }
-    match solver_first(solvers[0], dir, "reach", scripts, width) {
+    match solver_alone(solvers[0], dir, "reach", scripts, width) {
         .Ok(more) => for k in 0..again.len() { answers[again[k]].push("\n"); answers[again[k]].push(more[k]) }
         .Err(why) => return .Err(why.clone())
     }
     let out: Vec<Vec<blood.smt.Verdict>> = [blood.smt.verdicts(encs[i], answers[i]) for i in 0..encs.len()]
+    if solvers.len() > 1 {
+        let open: Vec<u64> = []
+        let rest: Vec<str> = []
+        for i in 0..out.len() {
+            let goals = [g for g in 0..out[i].len() if out[i][g] is .Open]
+            if goals.len() != 0 { open.push(i); rest.push(blood.smt.script(encs[i], goals)) }
+        }
+        match solver_alone(solvers[1], dir, "open", rest, width) {
+            .Ok(more) => for k in 0..open.len() {
+                let i = open[k]
+                let got = blood.smt.verdicts(encs[i], more[k])
+                for g in 0..got.len() { if out[i][g] is .Open { out[i][g] = got[g].clone() } }
+            }
+            .Err(why) => return .Err(why.clone())
+        }
+    }
     let left: Vec<(u64, u64)> = []
     for i in 0..out.len() { for g in 0..out[i].len() { if out[i][g] is .Open { left.push((i, g)) } } }
     match solver_races(solvers, dir, encs, left, width, mut out) { .Some(why) => .Err(why.clone()), .None => .Ok(out) }
@@ -107,7 +124,7 @@ priv fn solver_races(solvers: Vec<Solver>, dir: str, encs: Vec<blood.smt.Encodin
             let (job, goal) = left[next]
             next += 1
             let path = blood.drive_core.path_join_sep(dir, "goal$job-$goal.smt2")
-            if !(try { std.sys.Fs.write(path, std.bytes.of_str(blood.smt.script(encs[job], .Some(goal))))?; true } catch { std.sys.IoError { .. } => false }) {
+            if !(try { std.sys.Fs.write(path, std.bytes.of_str(blood.smt.script(encs[job], [goal])))?; true } catch { std.sys.IoError { .. } => false }) {
                 failed = .Some("cannot write `$path`")
                 break
             }
