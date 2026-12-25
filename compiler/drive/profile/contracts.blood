@@ -343,6 +343,13 @@ priv fn contract_jobs(mut cs: blood.query.QuerySession, link: blood_core.Product
     out
 }
 
+/// The functions that declare the clauses `jobs` prove.
+priv fn contract_declarers(jobs: Vec<ContractJob>, bodies: ContractBodies) -> Set<blood_core.DefName> {
+    let out: Set<blood_core.DefName> = []
+    for j in jobs { for g in j.enc.goals { if g.clause is .Some((at, _)) && bodies.names[at] is .Some(dn) { let _ = out.insert(dn.clone()) } } }
+    out
+}
+
 /// `job`'s goals with their `answers`, or unchecked when there are none.
 priv fn contract_goals(job: ContractJob, bodies: ContractBodies, answers: Option<Vec<blood.smt.Verdict>>, sites: ImportSites) -> ContractDef {
     let file = prof_k2_site_path(sites, job.def)
