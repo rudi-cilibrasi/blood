@@ -53,3 +53,39 @@ test "proof --list finds each clause once, closures included, and a missing solv
         }
     }
 }
+
+test "proof starts from the checks an earlier check saved, whole workspace or named targets" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let raw_dir = std.os.temp_dir(sse_tmp(), "contracts-reuse")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let saved_env = bp_save_env(["XDG_CACHE_HOME", "LOCALAPPDATA", "BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("LOCALAPPDATA", "$dir/xdg-cache")
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        assert staged_std_source("contracts reuse std seed", dir, "namespace std;\npub fn std_helper(x: u64) -> u64 { x + 1u64 }\nnamespace std.rt;\npub fn rt_leaf() {}\npub fn buf_flush() { rt_leaf() }\n") == 0u8
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 98 }, "")?
+        let ws = "$dir/ws"
+        b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\n")
+        let whole: Vec<str> = []
+        for (db, names, saved) in [("$dir/db-whole", whole, "HEAD"), ("$dir/db-named", ["src/lib.blood"], "selected/HEAD")] {
+            let check = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: names.clone() } }
+            let check_lib = staged_open_std("contracts reuse check std", mut disk, dir, id)
+            let check_prof = qv2_test_profile()
+            assert staged_qv2_run("contracts reuse check", check, ws, mut check_lib, id, mut check_prof).code == 0
+            assert std.sys.Fs.exists("${k2_cache_dir(db)}/$saved")?
+            let req = ProfileRequest { entry: "app", mode: .Contracts { targets: ["app"], options: ContractOptions { list: true } } }
+            let inv = CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: .Profile { req: req.clone() } }
+            let lib = staged_open_std("contracts reuse std", mut disk, dir, id)
+            let prof = qv2_test_profile()
+            let out = profile_prove_k2(inv, ws, mut lib, id, req, mut prof)?
+            assert out.code == 0
+            let rep = std.json.decode<ContractReport>(out.text.trim())?
+            assert rep.unchecked == 1 && rep.defs.len() == 1 && rep.defs[0].name == "app.careless"
+            assert prof.query is .Some(q) && q.rebuilds == 0 && q.rechecked == 0
+        }
+    }
+}
