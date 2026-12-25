@@ -69,9 +69,11 @@ test "proof starts from the checks an earlier check saved, whole workspace or na
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 98 }, "")?
         let ws = "$dir/ws"
         b2b_put(ws, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
-        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\n")
+        b2b_put(ws, "src/lib.blood", "namespace app;\npub fn take(b: u64, n: u64) -> u64 requires n <= b { b - n }\npub fn careless(b: u64, n: u64) -> u64 { take(b, n) }\npub fn low(b: u64) -> u64 { base(b) }\n")
+        let base = "namespace app;\npub fn base(b: u64) -> u64 { b }\n"
+        b2b_put(ws, "src/base.blood", base)
         let whole: Vec<str> = []
-        for (db, names, saved) in [("$dir/db-whole", whole, "HEAD"), ("$dir/db-named", ["src/lib.blood"], "selected/HEAD")] {
+        for (db, names, saved) in [("$dir/db-whole", whole, "HEAD"), ("$dir/db-named", ["src/"], "selected/HEAD")] {
             let check = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: names.clone() } }
             let check_lib = staged_open_std("contracts reuse check std", mut disk, dir, id)
             let check_prof = qv2_test_profile()
@@ -86,6 +88,16 @@ test "proof starts from the checks an earlier check saved, whole workspace or na
             let rep = std.json.decode<ContractReport>(out.text.trim())?
             assert rep.unchecked == 1 && rep.defs.len() == 1 && rep.defs[0].name == "app.careless"
             assert prof.query is .Some(q) && q.rebuilds == 0 && q.rechecked == 0
+            // The source these places come from is read only now, not with the checkout.
+            let goal = rep.defs[0].goals[0]
+            assert goal.file == "src/lib.blood" && goal.line == 3 && goal.declared.starts_with("src/lib.blood:2:")
+            // A refused caller in a file nobody edited is still quoted.
+            b2b_put(ws, "src/base.blood", "namespace app;\npub fn base(b: u64) -> u8 { 0u8 }\n")
+            let bad_lib = staged_open_std("contracts reuse refused std", mut disk, dir, id)
+            let bad_prof = qv2_test_profile()
+            let bad = profile_prove_k2(CliInvocation { format: .Compact, ..inv.clone() }, ws, mut bad_lib, id, req, mut bad_prof)?
+            assert bad.code != 0 && bad.text.contains("src/lib.blood:4") && bad.text.contains("base(b)")
+            b2b_put(ws, "src/base.blood", base)
         }
     }
 }
