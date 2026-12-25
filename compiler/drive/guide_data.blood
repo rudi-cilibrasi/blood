@@ -131,7 +131,7 @@ loop (i: u64 = 0, acc: u64 = 0) {
 `fn twice<T>(x: T, f: T -> T from { f }) -> T { f(f(x)) }`. Type args infer from arguments and expected type; write explicit `<Line>` only when unconstrained. Plain `<T>` on `fn`/`impl`/`trait` requires `Discard`; `?Discard` accepts linear values. `struct`/`enum` headers have no implicit `Discard`; `<T: Discard>` opts in. `@derive(...)` writes impls; `==`/`!=` dispatch via `std.Eq`, `< <= > >=` via `std.Ord` (only operator traits; arithmetic built-in). `.clone()` is built in: never derive it, and never `impl` a structural trait (`std.Clone`, `std.Copy`, `Discard`). No `as`: write `x.to_u64()`.
 
 ## Functions, failures, closures
-`fn f(x: T) -> U needs { S } fails { E }`: return type precedes `needs`/`fails`; optional `requires cond`, `ensures { r => cond }`. `fail .Bad { code: 42 }` picks the unique `fails` variant. `?` propagates, `??` defaults, `catch { E { .. } => v }` handles: name the variant of an enum error, join patterns with `|`, and pass other errors on with `_ => ?`. Closures are second-class (inline only): `xs.filter { x => x.ok }`, `{ (a: T, b: T) -> Ordering => b.n.cmp(a.n) }`; zero-arg `retry() { refresh() }` / `{ => refresh() }` (argument). Types: `A -> B` (bare read borrow, right-assoc), `() -> R`, `(A, B) -> R`, `(mut T) -> R`; clauses `from { ... }` then `fails E`.
+`fn f(x: T) -> U needs { S } fails { E }`: return type precedes `needs`/`fails`; optional `requires cond`, `ensures { r => cond }`. `fail .Bad { code: 42 }` picks the unique `fails` variant. `?` propagates, `??` defaults, `catch { E { .. } => v }` handles: name an enum error's variant, join patterns with `|`, pass others on: `_ => ?`. Closures go straight into calls: `xs.filter { x => x.ok }`, `{ (a: T, b: T) -> Ordering => b.n.cmp(a.n) }`; zero-arg `retry() { refresh() }` / `{ => refresh() }` (argument). Types: `A -> B` (read borrow, right-assoc), `() -> R`, `(A, B) -> R`, `(mut T) -> R`; clauses `from { .. }` then `fails E`. A stored closure (`fn(T) -> R`) can't capture.
 
 See also: `blood guide std`, `blood guide ownership`, `blood guide effects`
 "##
@@ -167,7 +167,7 @@ Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`
 10. Arena slice confined to its `provide { std.mem.Arena }` block (`region_escape_return`).
 11. `view T` field keeps lender live through holder move/clone.
 12. `Vec<view str>` accepted (`std.text.split_views`); `Vec<str>` never views.
-13. Closures second-class: pass literals directly (`second_class_closure`).
+13. Capturing closures go straight into calls (`T -> R`); only functions and other closures can be stored, as `fn(T) -> R` (`unsupported:closure`, `second_class_closure`).
 14. View cannot outlive its lender's block.
 
 ## Zero-RC buffers
@@ -391,7 +391,7 @@ Blood's own packages lock to `refs/tags/vX.Y.Z`, so run `blood pkg update` after
 
 - `BLOOD_TOOLCHAIN_REPO=owner/repo`: the GitHub repository for compilers and Blood's own packages, normally `anomalyco/blood`. If it's unset, compiler downloads try `BLOOD_RELEASE_REPO`.
 - `BLOOD_PKG_OFFICIAL_REPO`: changes the official repository URL, keeping the release tag for `.Blood`. Use `https://` or a clone's full path.
-- `BLOOD_PKG_CACHE`: where fetched packages are kept, normally `~/.cache/blood/pkgs` (`%LOCALAPPDATA%\blood\pkgs` on Windows).
+- `BLOOD_PKG_CACHE`: package cache (outside checkout); default `~/.cache/blood/v1/pkgs` (`%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows).
 - `BLOOD_PKG_ALLOW_LOCAL=1`: for testing, lets packages you fetch depend on local `file://` repositories. Your own `deps` never need it.
 - `BLOOD_STD_STORE`: the precompiled standard library, normally the `std-store` folder beside `blood`. Outside a workspace with `std/package.blood` (and for single-file `blood run`), `0`, lowercase `off`/`none`, or blank turns it off with no `std` fallback until you unset it or set it to a `std-store` path. A path is ignored when `blood` switches versions (disabled values stay set).
 
