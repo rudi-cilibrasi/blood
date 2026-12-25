@@ -258,6 +258,16 @@ priv fn prof_k2_attach_std_proofs(disk: blood.drive_core.Disk, lib: QueryStd, si
     }
 }
 
+/// The directory with the checks saved for the accepted head: `cache_dir`, where a whole-workspace
+/// `check` saves them, or else its `selected`, where a `check` of named targets does. `cache_dir`
+/// when neither has any.
+priv fn prof_k2_saved_checks(owner: blood.store_v2.Session, cache_dir: str) -> str needs { std.sys.Fs } {
+    for dir in [cache_dir.clone(), "$cache_dir/selected"] {
+        if (try blood.query.read_seal(dir)).ok() is .Some(seal) && seal.pin.fence == owner.owner() { return dir.clone() }
+    }
+    cache_dir.clone()
+}
+
 /// Pure-BIR `blood profile --prove <target...>`: opens and admits the checkout once across all
 /// targets (files, directories, packages, or exact definitions), evaluates only the matched
 /// targets' check/access/link products, and optionally weights surviving `CHECKED` sites by
@@ -326,6 +336,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         .Err(e) => return e
     }
     let staged_edit = qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
+    // Only now: loading the checkout above keeps its own files in the workspace's directory.
+    request.cache_dir = prof_k2_saved_checks(owner, request.cache_dir)
     let test_names = Set.new<blood_core.DefName>()
     for d in decls.view_of() {
         if d.is_test { let _ = test_names.insert(d.name.clone()) }
