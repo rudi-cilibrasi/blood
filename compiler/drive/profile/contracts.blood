@@ -206,8 +206,12 @@ priv fn contract_missing_body() -> compiler.BirFunction {
 /// A function with contracts to prove, encoded and waiting for the solver.
 priv struct ContractJob { name: str, def: blood_core.DefName, enc: blood.smt.Encoding }
 
-/// Encodes the function in unit `ui`, or `None` when it has no contract to prove.
-priv fn contract_job(
+/// A function with contracts to prove, whose body is `ContractBodies` entry `at`.
+priv struct ContractPlan { name: str, def: blood_core.DefName, at: u64, params: Vec<blood.smt.Param> }
+
+/// Decodes what proving the function in unit `ui` takes, or `None` when it has no contract to
+/// prove.
+priv fn contract_plan(
     mut bodies: ContractBodies,
     prog: blood.query.ClosedBundle,
     ui: u64,
@@ -216,7 +220,7 @@ priv fn contract_job(
     def: blood_core.DefName,
     ctx: Option<blood.diag.StoreSpanContext>,
     closure: bool,
-) -> Option<ContractJob> {
+) -> Option<ContractPlan> {
     let at = contract_body(mut bodies, prog, ui, unit_names)
     if !contract_reach(mut bodies, prog, at, unit_names) { return .None }
     // What a closure is called with isn't tracked: with no rules given, `encode` takes every
@@ -227,9 +231,7 @@ priv fn contract_job(
         let label = if ctx is .Some(c) && i < c.pres.locals.len() { c.pres.locals[i].clone() } else { "argument ${i + 1}" }
         params.push(blood.smt.Param { name: label, rule: rules[i] })
     }
-    let enc = blood.smt.encode(bodies.program, at, params)
-    if enc.goals.len() == 0 { return .None }
-    .Some(ContractJob { name: name.clone(), def: def.clone(), enc })
+    .Some(ContractPlan { name: name.clone(), def: def.clone(), at, params })
 }
 
 
@@ -326,7 +328,7 @@ priv fn contract_jobs(mut cs: blood.query.QuerySession, link: blood_core.Product
     for ui in 0..prog.units.len() {
         if keys.lookup(prog.units[ui].id) is .Some(key) && key.specialization is .None { own.insert(key.id, ui) }
     }
-    let out: Vec<ContractJob> = []
+    let plans: Vec<ContractPlan> = []
     for r in wanted {
         // Its own unit is missing: there is no body to read.
         let .Some(ui) = own.lookup(r.id) else { rep.skipped += 1; continue }
@@ -334,11 +336,20 @@ priv fn contract_jobs(mut cs: blood.query.QuerySession, link: blood_core.Product
         let work: Vec<u64> = [ui]
         while (try work.pop()).ok() is .Some(at) {
             if !seen.insert(at) { continue }
-            if contract_job(mut bodies, prog, at, unit_names, r.name, r.def, sites.context(r.def), at != ui) is .Some(job) { out.push(move job) }
+            if contract_plan(mut bodies, prog, at, unit_names, r.name, r.def, sites.context(r.def), at != ui) is .Some(plan) { plans.push(move plan) }
             for h in prog.units[at].unit.refs {
                 if h is .Some(hash) && prog.unit_by_hash.lookup(hash) is .Some(t) && keys.lookup(prog.units[t].id) is .Some(k) && k.id == r.id { work.push(t) }
             }
         }
+    }
+    // Every body is decoded by now, and encoding one function only reads them.
+    let program = bodies.program
+    let encoded: Vec<blood.smt.Encoding> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(plans.view_of(), 1, |p: ContractPlan| -> blood.smt.Encoding { blood.smt.encode(program, p.at, p.params) })
+    }
+    let out: Vec<ContractJob> = []
+    for i in 0..plans.len() {
+        if encoded[i].goals.len() != 0 { out.push(ContractJob { name: plans[i].name.clone(), def: plans[i].def.clone(), enc: encoded[i].clone() }) }
     }
     out
 }
