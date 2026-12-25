@@ -238,39 +238,47 @@ priv fn contract_plan(
 /// A function the run was asked about.
 priv struct ContractRoot { name: str, def: blood_core.DefName, id: blood_core.DefId }
 
-/// Whether a unit's own body checks a `requires` (`pre`) or an `ensures` (`post`).
-@derive(Copy)
-priv struct ContractMarks { pre: bool, post: bool }
+/// Whether a unit's own body checks a `requires` (`pre`) or an `ensures` (`post`), and what it calls.
+priv struct ContractMarks { pre: bool, post: bool, calls: Vec<blood.query.DevKey> }
 
-/// The marks of `unit`'s body. One that can't be read counts as having both, so nothing is skipped
-/// for want of an answer.
-priv fn contract_marks(unit: blood.Unit) -> ContractMarks {
-    let unread = ContractMarks { pre: true, post: true }
-    let f = try { blood.link.unit_frame(unit)? } catch { blood.Unsupported { .. } => return unread, std.Malformed { .. } => return unread }
-    ContractMarks { pre: blood.smt.has_requires(f), post: blood.smt.has_ensures(f) }
+/// Reads those of `keys` that are settled into `read`. A body that can't be decoded counts as
+/// checking both, so nothing is skipped for want of an answer.
+priv fn contract_read(mut cs: blood.query.QuerySession, keys: Set<blood.query.DevKey>, mut read: Map<blood.query.DevKey, ContractMarks>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let found: Vec<blood.query.DevKey> = []
+    let units: Vec<blood.Unit> = []
+    let calls: Vec<Vec<blood.query.DevKey>> = []
+    for key in keys.items_view() {
+        if read.contains(key) { continue }
+        let .Some(parts) = cs.instance_parts(key)? else { continue }
+        found.push(key)
+        units.push(parts.unit.clone())
+        calls.push([c for c in parts.calls])
+    }
+    let marks: Vec<(bool, bool)> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(units.view_of(), 16, |unit: blood.Unit| -> (bool, bool) {
+            let f = try { blood.link.unit_frame(unit)? } catch { blood.Unsupported { .. } => return (true, true), std.Malformed { .. } => return (true, true) }
+            (blood.smt.has_requires(f), blood.smt.has_ensures(f))
+        })
+    }
+    for i in 0..found.len() { read.insert(found[i], ContractMarks { pre: marks[i].0, post: marks[i].1, calls: calls[i].clone() }) }
 }
 
 /// Whether the function `id` or a closure in it has an `ensures`, or directly calls something with
-/// a `requires`. `None` when that hangs on units not settled yet, which are added to `missing`.
-/// `marks` remembers every unit read so far.
-priv fn contract_wanted(mut cs: blood.query.QuerySession, id: blood_core.DefId, mut marks: Map<blood.query.DevKey, ContractMarks>, mut missing: Set<blood.query.DevKey>) -> Option<bool> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+/// a `requires`. `None` when that hangs on units not in `read`, which are added to `missing`.
+priv fn contract_wanted(read: Map<blood.query.DevKey, ContractMarks>, id: blood_core.DefId, mut missing: Set<blood.query.DevKey>) -> Option<bool> {
     let seen: Set<blood.query.DevKey> = []
     let known = true
     // A closure is a unit of its own, under the id of the function that holds it.
     let work: Vec<blood.query.DevKey> = [blood.query.DevKey { id }]
     while (try work.pop()).ok() is .Some(key) {
         if !seen.insert(key) { continue }
-        let body = cs.instance_parts(key)?
-        let .Some(b) = body else { missing.insert(key); known = false; continue }
-        let mine = contract_marks(b.unit)
-        marks.insert(key, mine)
-        if mine.post { return .Some(true) }
-        for c in b.calls {
-            if marks.lookup(c) is .None {
-                if cs.instance_parts(c)? is .Some(callee) { marks.insert(c, contract_marks(callee.unit)) }
-                else { missing.insert(c); known = false }
+        let .Some(own) = read.get_view(key) else { missing.insert(key); known = false; continue }
+        if own.post { return .Some(true) }
+        for c in own.calls {
+            match read.get_view(c) {
+                .Some(callee) => if callee.pre { return .Some(true) }
+                .None => { missing.insert(c); known = false }
             }
-            if marks.lookup(c) is .Some(m) && m.pre { return .Some(true) }
             if c.id == id { work.push(c) }
         }
     }
@@ -282,7 +290,7 @@ priv fn contract_wanted(mut cs: blood.query.QuerySession, id: blood_core.DefId, 
 /// A function is kept whenever that gives no clear answer.
 priv fn contract_pick(mut cs: blood.query.QuerySession, fns: Vec<blood_core.DefName>, ids: Map<blood_core.DefName, blood_core.DefId>, request: blood.query.QueryRequest) -> Vec<blood_core.DefName> needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
     let keep: Vec<Option<bool>> = [.None for _ in fns]
-    let marks: Map<blood.query.DevKey, ContractMarks> = Map.new()
+    let read: Map<blood.query.DevKey, ContractMarks> = Map.new()
     let missing: Set<blood.query.DevKey> = []
     for n in fns { if ids.lookup(n) is .Some(id) { missing.insert(blood.query.DevKey { id }) } }
     // The functions themselves, then the generic instances and closures they name, then what those
@@ -293,9 +301,15 @@ priv fn contract_pick(mut cs: blood.query.QuerySession, fns: Vec<blood_core.DefN
         let more = request.clone()
         more.scope = blood.query.QueryScope.Roots(products.clone())
         if !cs.inspect_more(products, more)? || !cs.is_clean() { return fns.clone() }
-        missing = []
-        for i in 0..fns.len() {
-            if keep[i] is .None && ids.lookup(fns[i]) is .Some(id) { keep[i] = contract_wanted(mut cs, id, mut marks, mut missing)? }
+        // What they call is often settled already, and then needs no further round.
+        while true {
+            let had = read.len()
+            contract_read(mut cs, missing, mut read)?
+            if read.len() == had { break }
+            missing = []
+            for i in 0..fns.len() {
+                if keep[i] is .None && ids.lookup(fns[i]) is .Some(id) { keep[i] = contract_wanted(read, id, mut missing) }
+            }
         }
     }
     [fns[i].clone() for i in 0..fns.len() if keep[i] ?? true]
