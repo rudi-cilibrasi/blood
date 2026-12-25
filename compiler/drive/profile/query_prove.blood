@@ -354,7 +354,6 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         .Ok(value) => value
         .Err(miss) => return if req.mode is ProfileMode.Contracts { .. } { qv2_b2b_refusal("proof", "not_found", "no definition named `$miss`", fmt) } else { prof_k2_error("not_found", "prove: no definition named `$miss`", fmt) }
     }
-    let entries = try { qv2_entries(mut owner)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
     let _ = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) {
         .Ok(v) => v
         .Err(e) => return e
@@ -374,11 +373,15 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     for d in decls.view_of() {
         if d.is_test { let _ = test_names.insert(d.name.clone()) }
     }
-    let id_by_name = Map.with_capacity<blood_core.DefName, blood_core.DefId>(entries.len())
-    let name_by_id = Map.with_capacity<blood_core.DefId, blood_core.DefName>(entries.len())
-    for e in entries.view_of() {
-        id_by_name.insert(e.name.clone(), e.id)
-        name_by_id.insert(e.id, e.name.clone())
+    // Only the targets' ids: the catalog of every definition costs a quarter of a one-file run.
+    let id_by_name = Map.with_capacity<blood_core.DefName, blood_core.DefId>(names.len())
+    let name_by_id = Map.with_capacity<blood_core.DefId, blood_core.DefName>(names.len())
+    let fence = owner.view().fence()
+    for n in names {
+        if qv2_maybe_id(mut owner, n) is .Some(id) {
+            id_by_name.insert(n.clone(), id)
+            name_by_id.insert(id, n.clone())
+        } else if !qv2_unclaimed(mut owner, fence, n) { return qv2_b2b_qfault(blood.query.QueryFault.Unavailable, fmt) }
     }
     let total = names.len()
     let fns: Vec<blood_core.DefName> = []
@@ -504,8 +507,8 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         let def_by_hash = Map.new<blood.Hash, blood_core.DefName>()
         let seen_units = Set.new<blood.link.UnitId>()
         if want_labels {
-            for e in entries.view_of() {
-                def_by_hash.insert(blood.DefSubject.id(blood.DefSubject.Definition { hi: e.id.hi, lo: e.id.lo }), e.name.clone())
+            for id in name_by_id.keys_view() {
+                if name_by_id.get_view(id) is .Some(dn) { def_by_hash.insert(blood.DefSubject.id(blood.DefSubject.Definition { hi: id.hi, lo: id.lo }), dn.to_owned()) }
             }
         }
         if contracts is .Some(opts) {
