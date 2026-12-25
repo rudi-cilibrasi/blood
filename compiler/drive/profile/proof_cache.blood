@@ -1,8 +1,10 @@
 /// The answers `blood proof` keeps, so a clause is put to the solvers again only when its question
 /// changes. The key holds everything the solvers are told about one function, which solvers they are,
 /// and the compiler that reads their answers. The function's name and place are left out, so moving
-/// it keeps its answers. Only settled questions are kept: one that ran out of time is asked again. `--frozen` reads without writing,
-/// and what [[k2_cache_env_ok]] refuses, such as `BLOOD_NO_VERDICT_CACHE=1`, does neither.
+/// it keeps its answers. Only settled questions are kept: one that ran out of time is asked again.
+/// Finished reports are kept too, under all they were made from, so an unchanged run reads no
+/// function at all. `--frozen` reads without writing, and what [[k2_cache_env_ok]] refuses, such as
+/// `BLOOD_NO_VERDICT_CACHE=1`, does neither.
 namespace blood.drive;
 
 priv const PROOF_CACHE_TAG: str = "blood.drive.proof-answers.v1"
@@ -13,13 +15,25 @@ priv const PROOF_CACHE_MAX: u64 = 65536
 @derive(bind.Pack)
 priv struct ProofCacheRow { key: blood_core.ContentDigest, verdicts: Vec<blood.smt.Verdict> }
 
-/// Where a run of `compiler` keeps its answers; `file` is `None` for nowhere.
-priv struct ProofCache { file: Option<CheckoutFile>, write: bool, compiler: blood.Hash }
+priv const PROOF_REPORT_TAG: str = "blood.drive.proof-reports.v1"
+
+/// The most reports one store keeps. The latest come first.
+priv const PROOF_REPORT_MAX: u64 = 8
+
+@derive(bind.Pack)
+priv struct ProofReportRow { key: blood_core.ContentDigest, report: ContractReport }
+
+/// Where a run of `compiler` keeps its answers and `reports`; `None` is nowhere.
+priv struct ProofCache { file: Option<CheckoutFile>, reports: Option<CheckoutFile> = .None, write: bool, compiler: blood.Hash }
 
 priv fn proof_cache(db: str, frozen: bool, compiler: blood.Hash) -> ProofCache needs { std.os.Libc } {
-    let file: Option<CheckoutFile> = if db == "" || !k2_cache_env_ok() { .None }
-        else { .Some(CheckoutFile { path: "$db/k2-proof-answers", limit: blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD }) }
-    ProofCache { file, write: !frozen, compiler }
+    if db == "" || !k2_cache_env_ok() { return ProofCache { file: .None, write: false, compiler } }
+    let limit = blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD
+    ProofCache {
+        file: .Some(CheckoutFile { path: "$db/k2-proof-answers", limit }),
+        reports: .Some(CheckoutFile { path: "$db/k2-proof-reports", limit }),
+        write: !frozen, compiler,
+    }
 }
 
 /// The rows kept so far: none when the file is missing or damaged.
@@ -80,12 +94,54 @@ priv fn proof_cache_save(cache: ProofCache, keys: Vec<blood_core.ContentDigest>,
     let seen: Set<blood_core.ContentDigest> = []
     let keep: Vec<ProofCacheRow> = []
     for i in 0..keys.len() {
-        let open = for v in answers[i] { if v is .Open { break true } } else { false }
-        if !open && seen.insert(keys[i]) { keep.push(ProofCacheRow { key: keys[i], verdicts: answers[i].clone() }) }
+        if proof_settled(answers[i]) && seen.insert(keys[i]) { keep.push(ProofCacheRow { key: keys[i], verdicts: answers[i].clone() }) }
     }
     for r in rows {
         if keep.len() >= PROOF_CACHE_MAX { break }
         if seen.insert(r.key) { keep.push(ProofCacheRow { key: r.key, verdicts: r.verdicts.clone() }) }
     }
     let _ = file.save(blood.store_v2.envelope(PROOF_CACHE_TAG, blood_core.packed(keep).view_of()))
+}
+
+/// Whether none of `answers` ran out of time.
+priv fn proof_settled(answers: Vec<blood.smt.Verdict>) -> bool {
+    for v in answers { if v is .Open { break false } } else { true }
+}
+
+/// The key of the report on `facts`, which must hold everything else the report is made from.
+/// `None` when reports aren't kept or no solver can be looked at.
+priv fn proof_report_key(cache: ProofCache, opts: ContractOptions, facts: Vec<u8>) -> Option<blood_core.ContentDigest> needs { std.sys.Fs, std.os.Libc } {
+    if cache.reports is .None { return .None }
+    let solvers: Vec<Solver> = []
+    if !opts.list {
+        match solver_find(opts.solver) { .Ok(found) => solvers = found.clone(), .Err(_) => return .None }
+    }
+    let raw = proof_cache_tools(cache, solvers) ?? return .None
+    bind.Pack.pack(opts.list, mut raw.items)
+    bind.Pack.pack(facts, mut raw.items)
+    .Some(blood_core.digest(PROOF_REPORT_TAG, raw))
+}
+
+/// The reports kept so far: none when the file is missing or damaged.
+priv fn proof_report_rows(cache: ProofCache) -> Vec<ProofReportRow> needs { std.sys.Fs } {
+    let file = cache.reports ?? return []
+    let raw = file.read() ?? return []
+    blood.store_v2.open_envelope<Vec<ProofReportRow>>(PROOF_REPORT_TAG, raw.view_of()) ?? []
+}
+
+priv fn proof_report_find(cache: ProofCache, key: blood_core.ContentDigest) -> Option<ContractReport> needs { std.sys.Fs } {
+    for r in proof_report_rows(cache) { if r.key == key { return .Some(r.report.clone()) } }
+    .None
+}
+
+/// Keeps `report` first, then the older ones while there is room. A failed write only costs the work.
+priv fn proof_report_keep(cache: ProofCache, key: blood_core.ContentDigest, report: ContractReport) needs { std.sys.Fs } {
+    let .Some(file) = cache.reports else { return }
+    if !cache.write { return }
+    let keep: Vec<ProofReportRow> = [ProofReportRow { key, report: report.clone() }]
+    for r in proof_report_rows(cache) {
+        if keep.len() >= PROOF_REPORT_MAX { break }
+        if r.key != key { keep.push(ProofReportRow { key: r.key, report: r.report.clone() }) }
+    }
+    let _ = file.save(blood.store_v2.envelope(PROOF_REPORT_TAG, blood_core.packed(keep).view_of()))
 }

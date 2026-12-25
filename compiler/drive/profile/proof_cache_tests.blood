@@ -46,3 +46,35 @@ test "a question nobody answered in time is asked again" {
         assert proof_answers(cache, [late], dir, [sv_enc()], 2) is .Ok(again) && again[0][0] is .Proved
     }
 }
+
+test "a report is kept under its facts, solvers, compiler and list switch" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "proof-reports")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let place = CheckoutFile { path: "$dir/reports", limit: 1000000 }
+        let cache = ProofCache { file: .None, reports: .Some(place), write: true, compiler: blood.zero_hash() }
+        let opts = ContractOptions { solver: sv_solver(dir, "good", SV_PROVED).path }
+        let list = ContractOptions { list: true, ..opts.clone() }
+        let .Some(key) = proof_report_key(cache, opts, [1, 2]) else { assert false; return }
+        assert proof_report_key(cache, opts, [1, 2]) is .Some(k) && k == key
+        assert proof_report_key(cache, opts, [1, 3]) is .Some(k) && k != key
+        assert proof_report_key(cache, list, [1, 2]) is .Some(k) && k != key
+        assert proof_report_key(ProofCache { compiler: blood.Hash { a: 9, b: 0, c: 0, d: 0 }, ..cache.clone() }, opts, [1, 2]) is .Some(k) && k != key
+        let other = sv_solver(dir, "other", SV_PROVED)
+        assert proof_report_key(cache, ContractOptions { solver: other.path.clone() }, [1, 2]) is .Some(k) && k != key
+        assert proof_report_key(cache, ContractOptions { solver: "$dir/none" }, [1, 2]) is .None
+        let rep = ContractReport { ok: false, targets: ["app"], refuted: 1 }
+        proof_report_keep(ProofCache { write: false, ..cache.clone() }, key, rep)
+        assert proof_report_find(cache, key) is .None
+        proof_report_keep(cache, key, rep)
+        assert proof_report_find(cache, key) is .Some(got) && got == rep
+        // Newer reports push the oldest out.
+        for i in 0..PROOF_REPORT_MAX {
+            assert proof_report_find(cache, key) is .Some(_)
+            let .Some(next) = proof_report_key(cache, opts, [7, i.to_u8()]) else { assert false; return }
+            proof_report_keep(cache, next, rep)
+        }
+        assert proof_report_find(cache, key) is .None && proof_report_rows(cache).len() == PROOF_REPORT_MAX
+    }
+}

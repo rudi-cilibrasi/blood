@@ -91,6 +91,19 @@ test "proof starts from the checks an earlier check saved, whole workspace or na
             // The source these places come from is read only now, not with the checkout.
             let goal = rep.defs[0].goals[0]
             assert goal.file == "src/lib.blood" && goal.line == 3 && goal.declared.starts_with("src/lib.blood:2:")
+            // Unchanged, it is the kept report, and no function is read.
+            let same_lib = staged_open_std("contracts reuse same std", mut disk, dir, id)
+            let same_prof = qv2_test_profile()
+            let same = profile_prove_k2(inv, ws, mut same_lib, id, req, mut same_prof)?
+            assert same.text == out.text && same.code == 0 && same_prof.query is .None
+            // Moving a line changes no function, but it does change the report.
+            let lib_text = std.text.from_utf8_lossy(std.sys.Fs.read("$ws/src/lib.blood")?.view_of())
+            b2b_put(ws, "src/lib.blood", lib_text.replace("pub fn careless", "\npub fn careless"))
+            let moved_lib = staged_open_std("contracts reuse moved std", mut disk, dir, id)
+            let moved_prof = qv2_test_profile()
+            let moved = profile_prove_k2(inv, ws, mut moved_lib, id, req, mut moved_prof)?
+            assert std.json.decode<ContractReport>(moved.text.trim())?.defs[0].goals[0].line == 4
+            b2b_put(ws, "src/lib.blood", lib_text)
             // A refused caller in a file nobody edited is still quoted.
             b2b_put(ws, "src/base.blood", "namespace app;\npub fn base(b: u64) -> u8 { 0u8 }\n")
             let bad_lib = staged_open_std("contracts reuse refused std", mut disk, dir, id)

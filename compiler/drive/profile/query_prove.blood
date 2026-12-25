@@ -292,6 +292,27 @@ priv fn prof_k2_saved_checks(owner: blood.store_v2.Session, cache_dir: str) -> s
     cache_dir.clone()
 }
 
+/// What a proof report is made from, apart from the compiler and the solvers: every file's path and
+/// bytes (`sources`), the definitions they became, the library, the settings and the targets.
+priv fn prof_k2_report_facts(owner: blood.store_v2.Session, request: blood.query.QueryRequest, lib: QueryStd, sources: blood.Hash, takes_tests: bool, targets: Vec<str>, names: Vec<blood_core.DefName>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(sources, mut out.items)
+    bind.Pack.pack(owner.current().image, mut out.items)
+    bind.Pack.pack(lib.key, mut out.items)
+    bind.Pack.pack(lib.image, mut out.items)
+    bind.Pack.pack(lib.sources, mut out.items)
+    bind.Pack.pack(request.upstream, mut out.items)
+    bind.Pack.pack(request.domains, mut out.items)
+    for key in request.parameters.keys_view() {
+        bind.Pack.pack(key, mut out.items)
+        bind.Pack.pack(request.parameters.get_cloned(key), mut out.items)
+    }
+    bind.Pack.pack(takes_tests, mut out.items)
+    bind.Pack.pack(targets, mut out.items)
+    bind.Pack.pack(names, mut out.items)
+    out
+}
+
 /// Pure-BIR `blood profile --prove <target...>`: opens and admits the checkout once across all
 /// targets (files, directories, packages, or exact definitions), evaluates only the matched
 /// targets' check/access/link products, and optionally weights surviving `CHECKED` sites by
@@ -342,7 +363,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         HostRefusal { text, reason } => return qv2_host_refused(HostRefusal { text, reason }, fmt, 1u8)
         _ => ?
     }
-    let K2PreparedCheckout { program, decls: raw_decls, sites, edits_len, checkout_policy, checkout_digests, changed_paths, .. } = prepared
+    let K2PreparedCheckout { program, decls: raw_decls, sites, edits_len, sources, checkout_policy, checkout_digests, changed_paths, .. } = prepared
     let takes_tests = blood.drive_core.load_purpose_takes_tests(program.purpose)
     let decls = k2_prepared_decls(mut owner, request.cache_dir, move raw_decls, sites)
     let observed = Map.with_capacity<str, blood_core.ContentDigest>(program.files.len())
@@ -358,6 +379,12 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         .Ok(v) => v
         .Err(e) => return e
     }
+    // An unchanged run already has its report.
+    let kept = proof_cache(inv.db, inv.frozen, identity.image)
+    let report_key: Option<blood_core.ContentDigest> = if req.mode is ProfileMode.Contracts { options, .. } {
+        proof_report_key(kept, options, prof_k2_report_facts(owner, request, lib, sources, takes_tests, targets, names))
+    } else { .None }
+    if report_key is .Some(key) && proof_report_find(kept, key) is .Some(rep) { return render_contract_report(rep, fmt) }
     let staged_edit = qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
     // Reading every file's source costs as much as the rest of a small run, so read only what the
     // report quotes, once that is known.
@@ -522,7 +549,11 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             let bodies = ContractBodies {}
             let jobs = try { contract_jobs(mut cs, link, wanted, mut bodies, sites, mut contract_rep)? } catch { fault => return qv2_b2b_qfault(fault, fmt) }
             if prof_k2_read_text(mut text, mut disk, mut prof, mut lib, contract_declarers(jobs, bodies), mut sites, fmt) is .Some(error) { return error }
-            if contract_finish(jobs, bodies, sites, opts, proof_cache(inv.db, inv.frozen, identity.image), mut contract_rep) is .Some(why) { return qv2_b2b_host_fault("proof: $why", fmt) }
+            let settled = match contract_finish(jobs, bodies, sites, opts, kept, mut contract_rep) {
+                .Ok(all) => all
+                .Err(why) => return qv2_b2b_host_fault("proof: $why", fmt)
+            }
+            if settled && report_key is .Some(key) { proof_report_keep(kept, key, contract_rep) }
             return render_contract_report(contract_rep, fmt)
         }
         for r in selected {
