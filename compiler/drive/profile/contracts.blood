@@ -234,7 +234,7 @@ priv fn contract_job(
 
 
 /// A function the run was asked about.
-priv struct ContractRoot { product: blood_core.Product, name: str, def: blood_core.DefName, id: blood_core.DefId }
+priv struct ContractRoot { name: str, def: blood_core.DefName, id: blood_core.DefId }
 
 /// Whether a unit's own body checks a `requires` (`pre`) or an `ensures` (`post`).
 @derive(Copy)
@@ -299,49 +299,47 @@ priv fn contract_pick(mut cs: blood.query.QuerySession, fns: Vec<blood_core.DefN
     [fns[i].clone() for i in 0..fns.len() if keep[i] ?? true]
 }
 
+/// Asks for one link of all `roots`, the way a library links its exports, in place of one each.
+/// Functions share most of what they reach, so it costs about as much as the largest of them.
+/// Returns the product that names it, or `None` when `request` has no target to link for.
+priv fn contract_link_all(mut request: blood.query.QueryRequest, roots: Vec<V2Root>) -> Option<blood_core.Product> {
+    let key = blood.query.close_target_key()
+    let raw = request.parameters.get_cloned(key) ?? return .None
+    let target = blood_core.unpacked<blood.query.CloseTarget>(raw) ?? return .None
+    target.exports = [id for r in roots if blood.query.QuerySession.member_id(r.product) is .Some(id)]
+    if target.exports.len() != roots.len() { return .None }
+    request.parameters.insert(key, blood_core.packed(target))
+    request.scope = blood.query.QueryScope.Roots([roots[0].product])
+    .Some(roots[0].product)
+}
+
 /// Encodes every function in `wanted` that has a contract to prove, in the order given, each
-/// followed by the closures in it.
-///
-/// Closing a function gathers everything it can reach, which costs far more than encoding it. A
-/// closed bundle holds the same bodies for each function inside it as that function's own bundle
-/// would, so the largest go first and every wanted function found inside is done from there.
-priv fn contract_jobs(mut cs: blood.query.QuerySession, wanted: Vec<ContractRoot>, mut bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport) -> Vec<ContractJob> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let waiting: Map<blood_core.DefId, u64> = Map.with_capacity(wanted.len())
-    let order: Vec<(u64, u64)> = []
-    for i in 0..wanted.len() {
-        waiting.insert(wanted[i].id, i)
-        order.push((std.u64.MAX - cs.selected_link(wanted[i].product)?.units.len(), i))
-    }
-    order.sort()
-    let found: Vec<Vec<ContractJob>> = [[] for _ in wanted]
-    for (_, first) in order {
-        if !waiting.contains(wanted[first].id) { continue }
-        let prog = cs.closed(wanted[first].product)?
-        let link = cs.selected_link(wanted[first].product)?
-        let unit_names = prof_k2_unit_names(link)
-        let keys: Map<blood.link.UnitId, blood.query.DevKey> = Map.with_capacity(link.units.len())
-        for row in link.units { keys.insert(row.id, row.key) }
-        for k in prog.consts { if k.slice.static_scalar is .Some(n) { bodies.program.scalars.insert(k.baked.def, n) } }
-        for ui in 0..prog.units.len() {
-            let .Some(key) = keys.lookup(prog.units[ui].id) else { continue }
-            if key.specialization is .Some(_) { continue }
-            let .Some(i) = waiting.remove(key.id) else { continue }
-            let r = wanted[i]
-            let seen: Set<u64> = []
-            let work: Vec<u64> = [ui]
-            while (try work.pop()).ok() is .Some(at) {
-                if !seen.insert(at) { continue }
-                if contract_job(mut bodies, prog, at, unit_names, r.name, r.def, sites.context(r.def), at != ui) is .Some(job) { found[i].push(move job) }
-                for h in prog.units[at].unit.refs {
-                    if h is .Some(hash) && prog.unit_by_hash.lookup(hash) is .Some(t) && keys.lookup(prog.units[t].id) is .Some(k) && k.id == key.id { work.push(t) }
-                }
-            }
-        }
-        // Its own unit is missing: there is no body to read.
-        if waiting.remove(wanted[first].id) is .Some(_) { rep.skipped += 1 }
+/// followed by the closures in it. `link` holds them all.
+priv fn contract_jobs(mut cs: blood.query.QuerySession, link: blood_core.Product, wanted: Vec<ContractRoot>, mut bodies: ContractBodies, sites: ImportSites, mut rep: ContractReport) -> Vec<ContractJob> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let prog = cs.closed(link)?
+    let inputs = cs.selected_link(link)?
+    let unit_names = prof_k2_unit_names(inputs)
+    let keys: Map<blood.link.UnitId, blood.query.DevKey> = Map.with_capacity(inputs.units.len())
+    for row in inputs.units { keys.insert(row.id, row.key) }
+    for k in prog.consts { if k.slice.static_scalar is .Some(n) { bodies.program.scalars.insert(k.baked.def, n) } }
+    let own: Map<blood_core.DefId, u64> = Map.with_capacity(wanted.len())
+    for ui in 0..prog.units.len() {
+        if keys.lookup(prog.units[ui].id) is .Some(key) && key.specialization is .None { own.insert(key.id, ui) }
     }
     let out: Vec<ContractJob> = []
-    for jobs in move found { for j in move jobs { out.push(move j) } }
+    for r in wanted {
+        // Its own unit is missing: there is no body to read.
+        let .Some(ui) = own.lookup(r.id) else { rep.skipped += 1; continue }
+        let seen: Set<u64> = []
+        let work: Vec<u64> = [ui]
+        while (try work.pop()).ok() is .Some(at) {
+            if !seen.insert(at) { continue }
+            if contract_job(mut bodies, prog, at, unit_names, r.name, r.def, sites.context(r.def), at != ui) is .Some(job) { out.push(move job) }
+            for h in prog.units[at].unit.refs {
+                if h is .Some(hash) && prog.unit_by_hash.lookup(hash) is .Some(t) && keys.lookup(prog.units[t].id) is .Some(k) && k.id == r.id { work.push(t) }
+            }
+        }
+    }
     out
 }
 

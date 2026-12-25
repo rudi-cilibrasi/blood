@@ -24,8 +24,7 @@ priv fn shown(enc: Encoding, g: Goal) -> Vec<Input> {
 /// the input that reaches it, and then whether the check is reachable. `only` asks about one goal.
 /// It sets no time limit, which every solver spells its own way: the caller stops the process.
 pub fn script(enc: Encoding, only: Option<u64>) -> str {
-    let out = "(set-option :produce-models true)\n(set-logic QF_BV)\n"
-    out.push(enc.text)
+    let out = ""
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]
         if g.blocked is .Some(_) { continue }
@@ -37,7 +36,7 @@ pub fn script(enc: Encoding, only: Option<u64>) -> str {
         out.push("(pop 1)\n(echo \"@reach $i\")\n(push 1)\n(assert ${g.reach})\n(check-sat)\n(pop 1)\n")
     }
     out.push("(echo \"@end\")\n")
-    out
+    "(set-option :produce-models true)\n(set-logic QF_BV)\n${sliced(enc.text, out)}$out"
 }
 
 /// The unsigned value of `#x..`, `#b..`, `true` or `false`.
