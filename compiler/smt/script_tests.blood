@@ -62,3 +62,35 @@ test "a goal the encoder gave up on is never sent" {
     assert !script(enc, .None).contains("@bad 0")
     assert verdicts(enc, "@end\n")[0] is .Unknown { why } && why == "recursion"
 }
+
+test "one question about every check answers for each of them" {
+    let enc = st_enc([st_goal(.None), st_goal(.None)])
+    enc.goals[1].bad = "t1"
+    enc.goals[0].reach = "t2"
+    let all = script(enc, .None)
+    assert all.contains("(echo \"@all\")\n(push 1)\n(assert t2)\n(assert true)\n(check-sat)") && !all.contains("@reach")
+    let yes = "@bad 0\nunsat\n@bad 1\nunsat\n@all\nsat\n@end\n"
+    assert verdicts(enc, yes) == [.Proved, .Proved] && unreached(enc, yes) == []
+    // No input reaches them together: that says nothing about either one.
+    let no = "@bad 0\nunsat\n@bad 1\nsat\n((i0 #x01) (i1 #x00000000))\n@all\nunsat\n@end\n"
+    assert verdicts(enc, no)[0] is .Open
+    assert unreached(enc, no) == [0]
+    assert reaches(enc, [0]).contains("@reach 0") && !reaches(enc, [0]).contains("@reach 1")
+    // The second script's answer goes after the first one's.
+    assert verdicts(enc, "$no\n@reach 0\nsat\n@end\n")[0] is .Proved
+    assert verdicts(enc, "$no\n@reach 0\nunsat\n@end\n")[0] is .Unreachable
+    assert verdicts(enc, "$no\n(error \"line 4\")\n@reach 0\nsat\n@end\n")[0] is .Open
+}
+
+test "a violation that folded away is not asked about, only whether the check is reached" {
+    let g = st_goal(.None)
+    g.bad = "false"
+    let enc = st_enc([g])
+    assert !script(enc, .None).contains("@bad") && script(enc, .None).contains("@all")
+    assert verdicts(enc, "@all\nsat\n@end\n")[0] is .Proved
+    assert verdicts(enc, "@all\nunsat\n@end\n")[0] is .Open
+    assert verdicts(enc, "")[0] is .Open
+    let one = script(enc, .Some(0))
+    assert !one.contains("@bad") && one.contains("@reach 0")
+    assert verdicts(enc, "@reach 0\nunsat\n@end\n")[0] is .Unreachable
+}

@@ -20,23 +20,44 @@ priv fn shown(enc: Encoding, g: Goal) -> Vec<Input> {
     [enc.inputs[i].clone() for i in 0..g.known if !enc.inputs[i].vague]
 }
 
-/// A script that answers, for each goal that can be asked, whether a violation is reachable, with
-/// the input that reaches it, and then whether the check is reachable. `only` asks about one goal.
-/// It sets no time limit, which every solver spells its own way: the caller stops the process.
+/// Wraps `questions` with the options and the part of the encoding they depend on. It sets no time
+/// limit, which every solver spells its own way: the caller stops the process.
+priv fn asking(enc: Encoding, questions: str) -> str {
+    let out = "$questions(echo \"@end\")\n"
+    "(set-option :produce-models true)\n(set-logic QF_BV)\n${sliced(enc.text, out)}$out"
+}
+
+priv fn ask_reach(i: u64, g: Goal) -> str { "(echo \"@reach $i\")\n(push 1)\n(assert ${g.reach})\n(check-sat)\n(pop 1)\n" }
+
+/// A script that asks, for each goal that can be asked, whether a violation is reachable, with the
+/// input that reaches it. A violation that folded to `false` needs no question. It then asks
+/// whether one input reaches every check: most functions have one, and it answers for all of them.
+/// [[unreached]] names the goals left when there is none. `only` asks about one goal alone.
 pub fn script(enc: Encoding, only: Option<u64>) -> str {
     let out = ""
+    let all = ""
     for i in 0..enc.goals.len() {
         let g = enc.goals[i]
         if g.blocked is .Some(_) { continue }
         if only is .Some(o) && o != i { continue }
-        out.push("(echo \"@bad $i\")\n(push 1)\n(assert ${g.bad})\n(check-sat)\n")
-        let ask = ""
-        for v in shown(enc, g) { ask.push(" ${v.sym}") }
-        if ask != "" { out.push("(get-value ($ask))\n") }
-        out.push("(pop 1)\n(echo \"@reach $i\")\n(push 1)\n(assert ${g.reach})\n(check-sat)\n(pop 1)\n")
+        if g.bad != "false" {
+            out.push("(echo \"@bad $i\")\n(push 1)\n(assert ${g.bad})\n(check-sat)\n")
+            let ask = ""
+            for v in shown(enc, g) { ask.push(" ${v.sym}") }
+            if ask != "" { out.push("(get-value ($ask))\n") }
+            out.push("(pop 1)\n")
+        }
+        if only is .Some(_) { out.push(ask_reach(i, g)) } else { all.push("(assert ${g.reach})\n") }
     }
-    out.push("(echo \"@end\")\n")
-    "(set-option :produce-models true)\n(set-logic QF_BV)\n${sliced(enc.text, out)}$out"
+    if all != "" { out.push("(echo \"@all\")\n(push 1)\n$all(check-sat)\n(pop 1)\n") }
+    asking(enc, out)
+}
+
+/// A script that asks whether each of `goals` is reached. Its answer goes after the one it completes.
+pub fn reaches(enc: Encoding, goals: Vec<u64>) -> str {
+    let out = ""
+    for i in goals { out.push(ask_reach(i, enc.goals[i])) }
+    asking(enc, out)
 }
 
 /// The unsigned value of `#x..`, `#b..`, `true` or `false`.
@@ -129,6 +150,24 @@ priv fn first_line(s: str) -> str {
     ""
 }
 
+/// What `answer` says about violating goal `i`: `sat`, `unsat`, or anything else for no answer.
+priv fn bad_answer(enc: Encoding, i: u64, answer: str) -> str {
+    if enc.goals[i].bad == "false" { "unsat" } else { first_line(section(answer, "@bad $i") ?? "") }
+}
+
+/// What `answer` says about reaching goal `i`. One input that reaches every check reaches this one,
+/// but the lack of one says nothing about it.
+priv fn reach_answer(i: u64, answer: str) -> str {
+    let own = first_line(section(answer, "@reach $i") ?? "")
+    if own == "" && first_line(section(answer, "@all") ?? "") == "sat" { "sat" } else { own }
+}
+
+/// The goals `answer` shows can't be violated without saying whether they are reached.
+pub fn unreached(enc: Encoding, answer: str) -> Vec<u64> {
+    if complaint(answer) is .Some(_) { return [] }
+    [i for i in 0..enc.goals.len() if enc.goals[i].blocked is .None && bad_answer(enc, i, answer) == "unsat" && reach_answer(i, answer) == ""]
+}
+
 /// The verdict on every goal, [[Verdict.Open]] where the answer says nothing definite. An
 /// unexpected solver error voids the whole answer, so a malformed script never proves anything.
 pub fn verdicts(enc: Encoding, answer: str) -> Vec<Verdict> {
@@ -138,9 +177,8 @@ pub fn verdicts(enc: Encoding, answer: str) -> Vec<Verdict> {
         let g = enc.goals[i]
         if g.blocked is .Some(why) { out.push(.Unknown { why: why.clone() }); continue }
         if broken { out.push(.Open); continue }
-        let .Some(bad) = section(answer, "@bad $i") else { out.push(.Open); continue }
-        out.push(match first_line(bad) {
-            "unsat" => match first_line(section(answer, "@reach $i") ?? "") {
+        out.push(match bad_answer(enc, i, answer) {
+            "unsat" => match reach_answer(i, answer) {
                 "unsat" => Verdict.Unreachable
                 "sat" => .Proved
                 _ => .Open
@@ -148,7 +186,7 @@ pub fn verdicts(enc: Encoding, answer: str) -> Vec<Verdict> {
             "sat" => {
                 if g.inexact is .Some(why) { .Unknown { why: "it depends on ${why}" } }
                 else {
-                    match model(shown(enc, g), bad) {
+                    match model(shown(enc, g), section(answer, "@bad $i") ?? "") {
                         .Some(inputs) => .Refuted { inputs }
                         .None => .Open
                     }

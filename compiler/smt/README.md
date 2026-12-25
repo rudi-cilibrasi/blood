@@ -21,8 +21,13 @@ answer (`script.blood`). It is pure: `compiler/drive/profile/contracts.blood` fi
   value. So `proved` still holds, and an input that depends on such a value is reported as `unknown`
   with the reason, never as `refuted`. An op the encoder has no rule for may write every local.
 - **Only a clean `unsat` proves.** Any unexpected solver error, a timeout or a cut-off answer is
-  `unknown`. A check no input reaches is `unreachable`, because a contradictory `requires` would
-  otherwise prove anything.
+  `unknown`. The exception is a violation whose condition folds to `false`, which no solver is asked about.
+- **A proof must be reached.** A check no input reaches is `unreachable`, because a contradictory
+  `requires` would otherwise prove anything. One question asks for an input that reaches all of a
+  function's checks, which settles each of them. When there is none, each is asked about alone.
+- **Rewrites keep every value.** `fold.blood` may only replace a term with one that is equal for every
+  input, and `fold_tests.blood` tries each rule on every value of a small width. Slicing a script
+  drops definitions no question uses, and never an `assert`.
 - **Skip only on a clear answer.** Most functions have no contract and are never linked. One whose body,
   closures or callees could not be read is kept, so the list never misses a clause to save time.
 
