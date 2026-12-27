@@ -61,11 +61,14 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define GLYPH_RASTER_BUDGET_NS      (4uLL * 1000000uLL)
 #define GLYPH_RASTER_MIN_PER_FRAME  32u
 // Large glyphs keep one full-resolution coverage texture, not four atlas copies. Both limits
-// are per renderer; dedicated large-glyph exhaustion keeps resident glyphs until a face/scale
-// reset, while small-glyph shelf/hash exhaustion triggers a cooldown-gated atlas reset.
+// are per renderer; small-glyph shelf/hash exhaustion (and dedicated large-glyph exhaustion when
+// at least one dedicated slot is stale from an earlier frame) triggers a cooldown-gated atlas
+// reset, while a single frame that keeps every resident dedicated slot live does not thrash.
 #define LARGE_GLYPH_CAP   128
 #define LARGE_GLYPH_BYTES (24u << 20)
 #define GLYPH_MAX_PX      2048
+_Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_BYTES,
+               "single max-size glyph must fit in the dedicated pool");
 #define GLYPH_SINGLE_BIN_PX 128
 #define GLYPH_FALLBACK      (LARGE_GLYPH_CAP + 1)
 #define GLYPH_COLOR_BIT     0x8000u
@@ -76,12 +79,13 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define ICON_HASH_SIZE    2048
 #define ICON_READY_CAP    256
 #define ICON_INFLIGHT_CAP 512
-// Per ring slot: initial and max staged bytes for new icons (allocated lazily, auto-grows on burst).
+// Per ring slot (non-unified GPUs): initial and max staged bytes for new icons; the max also caps
+// per-frame direct icon upload bytes on unified memory.
 #define ICON_STAGE_INIT_BYTES  (256u << 10)
 #define ICON_STAGE_MAX_BYTES   (2u << 20)
 #define ICON_UPLOAD_CAP        256
-// Per ring slot: initial and max staged bytes for new small R8 glyphs (auto-grows on burst frames
-// so atlas_tex is never mutated from the CPU while earlier ring frames still sample it).
+// Per ring slot (non-unified GPUs): initial and max staged bytes for new small glyphs (auto-grows
+// on burst frames for MTLBlitCommandEncoder uploads into private atlas textures).
 #define GLYPH_STAGE_INIT_BYTES (256u << 10)
 #define GLYPH_STAGE_MAX_BYTES  (6u << 20)
 // Release idle staging buffers and frost blur targets after this many consecutive unused frames.
@@ -422,6 +426,12 @@ struct UiMetal {
     id<MTLTexture>             atlas_tex;
     id<MTLTexture>             color_atlas_tex;
     id<MTLTexture>             large_glyph_tex[LARGE_GLYPH_CAP];
+    uint64_t                   large_glyph_last_frame[LARGE_GLYPH_CAP];
+    uint64_t                   glyph_frame_seq;
+    uint64_t                   dedicated_alloc_fail_frame;
+    uint64_t                   color_atlas_fail_frame;
+    uint64_t                   raster_scratch_fail_frame;
+    uint64_t                   color_raster_scratch_fail_frame;
     id<MTLTexture>             glyph_fallback_tex;
     uint32_t                   large_glyph_count;
     size_t                     large_glyph_bytes;
@@ -443,6 +453,19 @@ struct UiMetal {
     uint64_t                   test_glyph_budget_ns;
     uint32_t                   test_glyph_budget_min;
     bool                       test_glyph_budget_force;
+    bool                       test_fail_large_glyph_alloc;
+    uint32_t                   test_large_glyph_alloc_attempts;
+    bool                       test_fail_glyph_stage;
+    uint32_t                   test_glyph_stage_attempts;
+    bool                       test_force_staged_atlas;
+    uint64_t                   test_atlas_blit_encoders;
+    uint64_t                   test_icon_uploads;
+    bool                       test_fail_color_atlas;
+    uint32_t                   test_color_atlas_attempts;
+    bool                       test_fail_raster_scratch;
+    uint32_t                   test_raster_scratch_attempts;
+    bool                       test_fail_color_raster_scratch;
+    uint32_t                   test_color_raster_scratch_attempts;
     uint64_t                   test_drop_retry_base_ns;
     uint64_t                   test_frame_wait_ns;
 #endif
@@ -579,21 +602,22 @@ struct UiMetal {
     uint32_t                   icon_seq;
     struct { uint64_t key; uint64_t khash; uint32_t seq; bool urgent; } inflight_icons[ICON_INFLIGHT_CAP];
 
-    // New icon texels never reach icon_atlas_tex from the CPU: each frame stages them in its ring
-    // slot and blits them in its own command buffer, which the queue orders after every earlier
-    // frame's reads of the atlas. icon_upload_n left over at the next frame means a dropped frame.
+    // On non-unified GPUs, each frame stages new icon texels in its ring slot and blits them in its
+    // own command buffer; icon_upload_n left over at the next frame means a dropped frame. On
+    // unified memory, disjoint shelf slots write directly via replaceRegion: and icon_stage is nil.
     id<MTLBuffer>              icon_stage[RING_COUNT];
     uint8_t                   *icon_stage_dst;
     uint32_t                   icon_stage_used;
     uint32_t                   icon_upload_n;
+    uint32_t                   icon_frame_uploads;
     uint32_t                   icon_idle_frames;
     bool                       icon_stage_short;
     // Render-thread-only: set when an already-ready prewarm icon is promoted to urgent mid-frame.
     bool                       urgent_ready_promoted;
     struct { uint16_t x; uint16_t y; uint16_t w; uint16_t h; uint32_t off; } icon_uploads[ICON_UPLOAD_CAP];
 
-    // Per-ring staging buffers for small R8 glyph uploads blitted before the frame's render pass.
-    // glyph_blit_n left over at the next frame means the previous frame dropped before commit.
+    // Per-ring staging buffers for non-unified GPUs (unused on unified memory, which writes
+    // disjoint shelf slots via replaceRegion:). Leftover glyph_blit_n means a dropped frame.
     id<MTLBuffer>              glyph_stage[RING_COUNT];
     uint8_t                   *glyph_stage_dst;
     uint32_t                   glyph_stage_used;
@@ -601,8 +625,10 @@ struct UiMetal {
     bool                       glyph_stage_short;
     bool                       glyph_budget_short;
     bool                       glyph_budget_active;
+    bool                       direct_atlas_supported;
     bool                       frame_offscreen;
     bool                       frame_atlas_reset;
+    bool                       frame_direct_upload;
     bool                       frame_saw_color_glyph;
     bool                       immediate_wake_needed;
     uint8_t                    drop_retry_shift;
@@ -830,6 +856,18 @@ static inline uint8_t lin_to_srgb_u8(float c) {
     return (uint8_t)roundf(s * 255.0f);
 }
 
+// Intel and AMD GPUs do not support MTLStorageModeShared textures even when an integrated GPU
+// reports hasUnifiedMemory; require Apple GPU family support alongside unified memory on macOS
+// and on the iOS Simulator (real iOS devices always use Apple-family unified-memory GPUs).
+static inline bool device_supports_direct_atlas(id<MTLDevice> dev) {
+    if (!dev) return false;
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
+    return true;
+#else
+    return dev.hasUnifiedMemory && [dev supportsFamily:MTLGPUFamilyApple1];
+#endif
+}
+
 static inline MTLStorageMode cpu_tex_storage_mode(id<MTLDevice> dev) {
 #if TARGET_OS_IOS
     (void)dev;
@@ -837,9 +875,20 @@ static inline MTLStorageMode cpu_tex_storage_mode(id<MTLDevice> dev) {
 #else
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return dev.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+    return device_supports_direct_atlas(dev) ? MTLStorageModeShared : MTLStorageModeManaged;
 #pragma clang diagnostic pop
 #endif
+}
+
+// Apple-family unified-memory devices upload disjoint, never-yet-sampled atlas shelf slots
+// directly via replaceRegion: on uncompressed MTLStorageModeShared textures, avoiding
+// MTLBlitCommandEncoder and per-ring staging buffers.
+static inline bool use_direct_atlas_upload(const UiMetal *m) {
+    if (!m) return false;
+#ifdef UI_METAL_TEST
+    if (m->test_force_staged_atlas) return false;
+#endif
+    return m->direct_atlas_supported;
 }
 
 // The CoreText weight trait of system weight w (0 regular, 1 medium, 2 semibold, 3 bold, 5 light).
@@ -944,7 +993,7 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
             return m->fonts[i].font;
         }
     }
-    CGFloat pt = (CGFloat)size_milli / 16.0;
+    CGFloat pt = (CGFloat)size_milli / 64.0;
     if (pt < 6.0) pt = 6.0;
     CTFontRef base = NULL;
     bool system_face = false;
@@ -1233,12 +1282,12 @@ bool ui_metal_set_face_features(UiMetal *m, uint32_t face, const uint8_t *spec, 
     return true;
 }
 
-// Exact size quantization (INTERFACE §1.4): floor(size_pt * 16 + 0.5), clamped to 1..65535,
+// Exact size quantization (INTERFACE §1.4): floor(size_pt * 64 + 0.5), clamped to 1..65535,
 // matching ui.engine.size_pt_to_milli in pkg/ui/gpu/abi.blood bit-for-bit for finite sizes. Invalid/non-finite sizes return 0.
 static uint16_t txb_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)size_pt * 16.0);
+    if (size_pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)size_pt * 64.0);
     if (sm < 1) sm = 1;
     return (uint16_t)sm;
 }
@@ -1463,6 +1512,13 @@ static void ui_ct_fill_caret_table(CTLineRef line, CFIndex utf16_len,
     }
 }
 
+// Font.measure_key() packs 11 feature bits (0x7ff00: letter_spacing, tabular_digits) above the
+// 8-bit face slot. Mask to the slot until CoreText measurement applies those bits.
+static inline uint8_t measure_key_face(uint32_t key) {
+    _Static_assert(FACE_SLOTS == 256, "8-bit face slot mask requires 256 slots");
+    return (uint8_t)(key & 255u);
+}
+
 /// One shaped line for hit testing, caret placement, selection and reveal. Each
 /// offset names a UTF-8 grapheme boundary, including the end of the line.
 /// On mixed-direction lines, line ends and run boundaries use the lower-level
@@ -1472,10 +1528,10 @@ uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, f
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {
     if (!m || !text || !len || len > 1048576 || !bytes || !out || !count || count > cap ||
-        !isfinite(size) || size <= 0 || face >= FACE_SLOTS) return 0;
+        !isfinite(size) || size <= 0 || face > UINT32_MAX) return 0;
     uint16_t sm = txb_size_milli(size);
     if (sm == 0u) return 0;
-    CTFontRef font = copy_font(m, sm, (uint8_t)face);
+    CTFontRef font = copy_font(m, sm, measure_key_face((uint32_t)face));
     if (!font) return 0;
     NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     if (!string) { CFRelease(font); return 0; }
@@ -1713,7 +1769,7 @@ bool ui_metal_measure_text_cached(UiMetal *m, const uint8_t *text, uint64_t text
                                   float size_pt, uint32_t weight, float *width) {
     if (!m || !text || !text_len || text_len > WIDTH_MAX_BYTES || !width ||
         !(size_pt > 0.0f) || !isfinite(size_pt)) return false;
-    uint8_t face = weight < FACE_SLOTS ? (uint8_t)weight : 0;
+    uint8_t face = measure_key_face(weight);
     uint16_t size_milli = txb_size_milli(size_pt);
     os_unfair_lock_lock(&m->width_mu);
     WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
@@ -1734,7 +1790,7 @@ float ui_metal_measure_text(
     if (!m || !text || text_len == 0 || text_len > 1048576u || !(size_pt > 0.0f) || isnan(size_pt) || isinf(size_pt)) return 0.0f;
     uint16_t size_milli = txb_size_milli(size_pt);
     bool custom_family = family != NULL && family_len > 0 && family_len <= 4096u;
-    uint8_t face = (uint8_t)(weight < FACE_SLOTS ? weight : 0u);
+    uint8_t face = measure_key_face(weight);
 
     bool cacheable = !custom_family && text_len <= WIDTH_MAX_BYTES;
     uint64_t gen = 0;
@@ -1756,7 +1812,7 @@ float ui_metal_measure_text(
 
     CTFontRef font = NULL;
     if (custom_family) {
-        CGFloat pt = (CGFloat)size_milli / 16.0;
+        CGFloat pt = (CGFloat)size_milli / 64.0;
         if (pt < 6.0) pt = 6.0;
         CTFontDescriptorRef desc = NULL;
         if (memchr(family, '/', (size_t)family_len) != NULL) {
@@ -1764,18 +1820,18 @@ float ui_metal_measure_text(
         } else {
             CFStringRef fname = CFStringCreateWithBytes(NULL, family, (CFIndex)family_len, kCFStringEncodingUTF8, false);
             if (fname) {
-                desc = family_desc(fname, (uint8_t)(weight > 3u ? 3u : weight));
+                desc = family_desc(fname, (uint8_t)(face > 3u ? 3u : face));
                 CFRelease(fname);
             }
         }
         if (desc) {
             font = CTFontCreateWithFontDescriptor(desc, pt, NULL);
             CFRelease(desc);
-            if (font && memchr(family, '/', (size_t)family_len) != NULL && weight > 0u) {
-                font = with_weight(font, pt, (uint8_t)(weight > 3u ? 3u : weight));
+            if (font && memchr(family, '/', (size_t)family_len) != NULL && face > 0u) {
+                font = with_weight(font, pt, (uint8_t)(face > 3u ? 3u : face));
             }
         }
-        if (!font) font = copy_font(m, size_milli, (uint8_t)(weight <= FACE_MONO ? weight : 0u));
+        if (!font) font = copy_font(m, size_milli, (uint8_t)(face <= FACE_MONO ? face : 0u));
     } else {
         font = copy_font(m, size_milli, face);
     }
@@ -2027,7 +2083,8 @@ bool ui_metal_clear_external(UiMetal *m, uint32_t slot) {
 static const AtlasEntry *glyph_fallback(UiMetal *m) {
     static const AtlasEntry box = { .w = 16, .h = 24, .by = -24, .used = true, .texture = GLYPH_FALLBACK };
     if (!m->glyph_limit_reported) {
-        fprintf(stderr, "ui metal: glyph cache or raster limit reached; drawing missing-glyph boxes until atlas reset\n");
+        fprintf(stderr,
+                "ui metal: glyph cache or raster limit reached; drawing missing-glyph boxes\n");
         m->glyph_limit_reported = true;
     }
     return &box;
@@ -2216,6 +2273,77 @@ uint32_t ui_metal_test_pipeline_count(UiMetal *m) {
 }
 uint64_t ui_metal_test_glyph_uploads(UiMetal *m) { return m->glyph_uploads; }
 uint32_t ui_metal_test_large_glyph_count(UiMetal *m) { return m->large_glyph_count; }
+uint32_t ui_metal_test_cached_fallback_count(UiMetal *m) {
+    if (!m) return 0u;
+    uint32_t count = 0u;
+    for (uint32_t i = 0; i < GLYPH_HASH_SIZE; i++) {
+        if (m->glyph_map[i].used &&
+            (m->glyph_map[i].texture & (uint16_t)~GLYPH_COLOR_BIT) == GLYPH_FALLBACK) {
+            count++;
+        }
+    }
+    return count;
+}
+bool ui_metal_test_atlas_overflowed(UiMetal *m) { return m ? m->atlas_overflowed : false; }
+void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *m, bool fail) {
+    if (m) m->test_fail_large_glyph_alloc = fail;
+}
+uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *m) {
+    return m ? m->test_large_glyph_alloc_attempts : 0u;
+}
+void ui_metal_test_set_fail_glyph_stage(UiMetal *m, bool fail) {
+    if (m) m->test_fail_glyph_stage = fail;
+}
+uint32_t ui_metal_test_glyph_stage_attempts(UiMetal *m) {
+    return m ? m->test_glyph_stage_attempts : 0u;
+}
+void ui_metal_test_set_force_staged_atlas(UiMetal *m, bool force) {
+    if (m && !m->atlas_tex && !m->color_atlas_tex && !m->icon_atlas_tex) {
+        m->test_force_staged_atlas = force;
+    }
+}
+bool ui_metal_test_uses_direct_atlas(UiMetal *m) {
+    return use_direct_atlas_upload(m);
+}
+uint64_t ui_metal_test_atlas_blit_encoders(UiMetal *m) {
+    return m ? m->test_atlas_blit_encoders : 0uLL;
+}
+uint64_t ui_metal_test_atlas_stage_bytes(UiMetal *m) {
+    if (!m) return 0uLL;
+    uint64_t total = 0uLL;
+    for (uint32_t i = 0u; i < RING_COUNT; i++) {
+        if (m->glyph_stage[i]) total += (uint64_t)m->glyph_stage[i].length;
+        if (m->icon_stage[i]) total += (uint64_t)m->icon_stage[i].length;
+    }
+    return total;
+}
+uint32_t ui_metal_test_icon_atlas_size(UiMetal *m) {
+    return m ? m->icon_atlas_size : 0u;
+}
+bool ui_metal_test_last_frame_valid(UiMetal *m) {
+    return m ? m->last_frame.valid : false;
+}
+uint64_t ui_metal_test_icon_uploads(UiMetal *m) {
+    return m ? m->test_icon_uploads : 0uLL;
+}
+void ui_metal_test_set_fail_color_atlas(UiMetal *m, bool fail) {
+    if (m) m->test_fail_color_atlas = fail;
+}
+uint32_t ui_metal_test_color_atlas_attempts(UiMetal *m) {
+    return m ? m->test_color_atlas_attempts : 0u;
+}
+void ui_metal_test_set_fail_raster_scratch(UiMetal *m, bool fail) {
+    if (m) m->test_fail_raster_scratch = fail;
+}
+uint32_t ui_metal_test_raster_scratch_attempts(UiMetal *m) {
+    return m ? m->test_raster_scratch_attempts : 0u;
+}
+void ui_metal_test_set_fail_color_raster_scratch(UiMetal *m, bool fail) {
+    if (m) m->test_fail_color_raster_scratch = fail;
+}
+uint32_t ui_metal_test_color_raster_scratch_attempts(UiMetal *m) {
+    return m ? m->test_color_raster_scratch_attempts : 0u;
+}
 uint64_t ui_metal_test_frame_builds(UiMetal *m) { return m->txb_frame_builds; }
 uint64_t ui_metal_test_label_builds(UiMetal *m) { return m->label_builds; }
 uint64_t ui_metal_test_label_trunc_builds(UiMetal *m) { return m->label_trunc_builds; }
@@ -2273,22 +2401,33 @@ bool ui_metal_test_atlas_state(UiMetal *m, uint32_t *out_usage, uint32_t *out_st
     if (out_needs_clear) *out_needs_clear = m->atlas_needs_clear;
     if (out_nonzero) {
         size_t bytes = (size_t)ATLAS_SIZE * ATLAS_SIZE;
-        id<MTLBuffer> buf = [m->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
-        if (!buf || !cb) return false;
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        if (!blit) return false;
-        [blit copyFromTexture:m->atlas_tex sourceSlice:0 sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(ATLAS_SIZE, ATLAS_SIZE, 1)
-                     toBuffer:buf destinationOffset:0 destinationBytesPerRow:ATLAS_SIZE
-          destinationBytesPerImage:bytes];
-        [blit endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return false;
-        const uint8_t *p = (const uint8_t *)buf.contents;
         uint64_t nz = 0;
-        for (size_t i = 0; i < bytes; i++) if (p[i] != 0) nz++;
+        if (m->atlas_tex.storageMode == MTLStorageModeShared) {
+            uint8_t *px = malloc(bytes);
+            if (!px) return false;
+            [m->atlas_tex getBytes:px bytesPerRow:ATLAS_SIZE
+                        fromRegion:MTLRegionMake2D(0, 0, ATLAS_SIZE, ATLAS_SIZE) mipmapLevel:0];
+            for (size_t i = 0; i < bytes; i++) if (px[i] != 0) nz++;
+            free(px);
+        } else {
+            id<MTLBuffer> buf = [m->device newBufferWithLength:bytes
+                                                       options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+            if (!buf || !cb) return false;
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (!blit) return false;
+            [blit copyFromTexture:m->atlas_tex sourceSlice:0 sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(ATLAS_SIZE, ATLAS_SIZE, 1)
+                         toBuffer:buf destinationOffset:0 destinationBytesPerRow:ATLAS_SIZE
+              destinationBytesPerImage:bytes];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return false;
+            const uint8_t *p = (const uint8_t *)buf.contents;
+            for (size_t i = 0; i < bytes; i++) if (p[i] != 0) nz++;
+        }
         *out_nonzero = nz;
     }
     return true;
@@ -2498,14 +2637,46 @@ static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font) {
     return NULL;
 }
 
-// No atlas allocation in windows without text. The private texture is cleared
-// to zero on the GPU before first use and after each atlas reset so
-// uninitialized 1 px gutters cannot bleed along glyph edges.
+_Static_assert(ICON_ATLAS_MAX_SIZE * 4u <= sizeof(((UiMetal *)0)->icon_raster_buf),
+               "icon_raster_buf holds one full icon atlas row");
+_Static_assert(ATLAS_SIZE <= sizeof(((UiMetal *)0)->icon_raster_buf),
+               "icon_raster_buf holds one full glyph atlas row");
+_Static_assert(COLOR_ATLAS_SIZE * 4u <= sizeof(((UiMetal *)0)->icon_raster_buf),
+               "icon_raster_buf holds one full color atlas row");
+
+// Zeroes a rectangle of a CPU-accessible atlas texture using icon_raster_buf as scratch.
+// Callers must only clear freshly allocated textures or after draining all in-flight GPU frames.
+static void clear_atlas_rect(UiMetal *m, id<MTLTexture> tex, uint32_t x, uint32_t y,
+                             uint32_t w, uint32_t h, uint32_t bpp) {
+    if (!tex || w == 0u || h == 0u || bpp == 0u) return;
+    const size_t row_bytes = (size_t)w * (size_t)bpp;
+    const uint32_t chunk_rows = (uint32_t)(sizeof(m->icon_raster_buf) / row_bytes);
+    if (chunk_rows == 0u) return;
+    const uint32_t fill_rows = chunk_rows < h ? chunk_rows : h;
+    memset(m->icon_raster_buf, 0, (size_t)fill_rows * row_bytes);
+    for (uint32_t row = 0u; row < h; row += chunk_rows) {
+        uint32_t rows = (h - row >= chunk_rows) ? chunk_rows : (h - row);
+        [tex replaceRegion:MTLRegionMake2D(x, y + row, w, rows)
+               mipmapLevel:0
+                 withBytes:m->icon_raster_buf
+               bytesPerRow:row_bytes];
+    }
+}
+
+// No atlas allocation in windows without text. On unified memory the atlas is uncompressed
+// Shared (allowGPUOptimizedContents = NO avoids shared per-tile compression metadata while
+// earlier frames read adjacent slots) and zeroed on the CPU before first use and on GPU-idle
+// reset; on non-unified GPUs it stays Private and clears via a render pass.
 static bool ensure_glyph_atlas(UiMetal *m) {
     if (m->atlas_tex) return true;
-    MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:ATLAS_SIZE height:ATLAS_SIZE mipmapped:NO];
-    ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-    ad.storageMode = MTLStorageModePrivate;
+    bool direct = use_direct_atlas_upload(m);
+    MTLTextureDescriptor *ad = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                     width:ATLAS_SIZE height:ATLAS_SIZE mipmapped:NO];
+    ad.usage = direct ? MTLTextureUsageShaderRead
+                      : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    ad.storageMode = direct ? MTLStorageModeShared : MTLStorageModePrivate;
+    if (direct) ad.allowGPUOptimizedContents = NO;
     id<MTLTexture> atlas = [m->device newTextureWithDescriptor:ad];
     MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:24 mipmapped:NO];
     fd.usage = MTLTextureUsageShaderRead;
@@ -2517,23 +2688,47 @@ static bool ensure_glyph_atlas(UiMetal *m) {
         if (x == 1 || x == 14 || y == 1 || y == 22 || x == 1 + y / 2) box[y * 16 + x] = 255;
     [fallback replaceRegion:MTLRegionMake2D(0, 0, 16, 24) mipmapLevel:0 withBytes:box bytesPerRow:16];
     m->atlas_tex = atlas;
-    m->atlas_needs_clear = true;
+    if (direct) {
+        clear_atlas_rect(m, atlas, 0u, 0u, ATLAS_SIZE, ATLAS_SIZE, 1u);
+        m->atlas_needs_clear = false;
+    } else {
+        m->atlas_needs_clear = true;
+    }
     m->glyph_fallback_tex = fallback;
     return true;
 }
 
 static bool ensure_color_glyph_atlas(UiMetal *m) {
     if (m->color_atlas_tex) return true;
+    if (m->color_atlas_fail_frame == m->glyph_frame_seq) return false;
+    bool direct = use_direct_atlas_upload(m);
     MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:COLOR_ATLAS_SIZE
                                                                                  height:COLOR_ATLAS_SIZE
                                                                               mipmapped:NO];
-    ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-    ad.storageMode = MTLStorageModePrivate;
+    ad.usage = direct ? MTLTextureUsageShaderRead
+                      : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    ad.storageMode = direct ? MTLStorageModeShared : MTLStorageModePrivate;
+    if (direct) ad.allowGPUOptimizedContents = NO;
+#ifdef UI_METAL_TEST
+    m->test_color_atlas_attempts++;
+    id<MTLTexture> atlas = m->test_fail_color_atlas
+        ? nil
+        : [m->device newTextureWithDescriptor:ad];
+#else
     id<MTLTexture> atlas = [m->device newTextureWithDescriptor:ad];
-    if (!atlas) return false;
+#endif
+    if (!atlas) {
+        m->color_atlas_fail_frame = m->glyph_frame_seq;
+        return false;
+    }
     m->color_atlas_tex = atlas;
-    m->color_atlas_needs_clear = true;
+    if (direct) {
+        clear_atlas_rect(m, atlas, 0u, 0u, COLOR_ATLAS_SIZE, COLOR_ATLAS_SIZE, 4u);
+        m->color_atlas_needs_clear = false;
+    } else {
+        m->color_atlas_needs_clear = true;
+    }
     return true;
 }
 
@@ -2552,6 +2747,10 @@ static void release_idle_buffer(id<MTLBuffer> __strong *buf, bool gpu_idle) {
 
 // Reserves 4-byte-aligned staging bytes in the current (GPU-idle) ring slot's glyph_stage buffer.
 static bool glyph_stage_reserve(UiMetal *m, uint16_t w, uint16_t h, uint32_t bpp, uint32_t *out_off) {
+#ifdef UI_METAL_TEST
+    m->test_glyph_stage_attempts++;
+    if (m->test_fail_glyph_stage) return false;
+#endif
     uint32_t ri = m->ring_ix;
     uint32_t off = (m->glyph_stage_used + 3u) & ~3u;
     size_t bytes = (size_t)w * (size_t)h * (size_t)bpp;
@@ -2588,17 +2787,33 @@ static bool glyph_stage_reserve(UiMetal *m, uint16_t w, uint16_t h, uint32_t bpp
 // color space, context and backing store once; a larger glyph regrows them, smaller glyphs reuse.
 static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
     if (m->txb_raster_ctx && m->txb_raster_buf && m->txb_raster_w >= gw && m->txb_raster_h >= gh) return true;
-    if (!m->txb_gray_space) {
-        m->txb_gray_space = CGColorSpaceCreateDeviceGray();
-        if (!m->txb_gray_space) return false;
-    }
     uint32_t nw = m->txb_raster_w > gw ? m->txb_raster_w : gw;
     uint32_t nh = m->txb_raster_h > gh ? m->txb_raster_h : gh;
     if (nw == 0 || nh == 0) return false;
+    if (m->raster_scratch_fail_frame == m->glyph_frame_seq) return false;
+    if (!m->txb_gray_space) {
+        m->txb_gray_space = CGColorSpaceCreateDeviceGray();
+        if (!m->txb_gray_space) {
+            m->raster_scratch_fail_frame = m->glyph_frame_seq;
+            return false;
+        }
+    }
+#ifdef UI_METAL_TEST
+    m->test_raster_scratch_attempts++;
+    uint8_t *buf = m->test_fail_raster_scratch ? NULL : malloc((size_t)nw * (size_t)nh);
+#else
     uint8_t *buf = malloc((size_t)nw * (size_t)nh);
-    if (!buf) return false;
+#endif
+    if (!buf) {
+        m->raster_scratch_fail_frame = m->glyph_frame_seq;
+        return false;
+    }
     CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaNone);
-    if (!ctx) { free(buf); return false; }
+    if (!ctx) {
+        free(buf);
+        m->raster_scratch_fail_frame = m->glyph_frame_seq;
+        return false;
+    }
     if (m->txb_raster_ctx) CGContextRelease(m->txb_raster_ctx);
     free(m->txb_raster_buf);
     m->txb_raster_ctx = ctx;
@@ -2616,21 +2831,37 @@ static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
 static bool txb_ensure_color_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
     if (m->txb_color_raster_ctx && m->txb_color_raster_buf &&
         m->txb_color_raster_w >= gw && m->txb_color_raster_h >= gh) return true;
-    if (!m->txb_srgb_space) {
-        m->txb_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        if (!m->txb_srgb_space) return false;
-    }
     uint32_t nw = m->txb_color_raster_w > gw ? m->txb_color_raster_w : gw;
     uint32_t nh = m->txb_color_raster_h > gh ? m->txb_color_raster_h : gh;
     if (nw == 0u || nh == 0u || nw > GLYPH_MAX_PX || nh > GLYPH_MAX_PX) return false;
+    if (m->color_raster_scratch_fail_frame == m->glyph_frame_seq) return false;
+    if (!m->txb_srgb_space) {
+        m->txb_srgb_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!m->txb_srgb_space) {
+            m->color_raster_scratch_fail_frame = m->glyph_frame_seq;
+            return false;
+        }
+    }
     size_t bpr = (size_t)nw * 4u;
+#ifdef UI_METAL_TEST
+    m->test_color_raster_scratch_attempts++;
+    uint8_t *buf = m->test_fail_color_raster_scratch ? NULL : malloc(bpr * (size_t)nh);
+#else
     uint8_t *buf = malloc(bpr * (size_t)nh);
-    if (!buf) return false;
+#endif
+    if (!buf) {
+        m->color_raster_scratch_fail_frame = m->glyph_frame_seq;
+        return false;
+    }
     CGContextRef ctx = CGBitmapContextCreate(
         buf, (size_t)nw, (size_t)nh, 8, bpr, m->txb_srgb_space,
         (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst)
     );
-    if (!ctx) { free(buf); return false; }
+    if (!ctx) {
+        free(buf);
+        m->color_raster_scratch_fail_frame = m->glyph_frame_seq;
+        return false;
+    }
     if (m->txb_color_raster_ctx) CGContextRelease(m->txb_color_raster_ctx);
     free(m->txb_color_raster_buf);
     m->txb_color_raster_ctx = ctx;
@@ -2691,7 +2922,13 @@ static const AtlasEntry *atlas_lookup_or_raster(
             idx = slot;
             goto miss;
         }
-        if (m->glyph_map[slot].key == key) return &m->glyph_map[slot];
+        if (m->glyph_map[slot].key == key) {
+            uint16_t base = m->glyph_map[slot].texture & (uint16_t)~GLYPH_COLOR_BIT;
+            if (base >= 1u && base <= m->large_glyph_count) {
+                m->large_glyph_last_frame[base - 1u] = m->glyph_frame_seq;
+            }
+            return &m->glyph_map[slot];
+        }
     }
     // Never reset mid-frame on pressure; schedule a cooldown-gated reset at the start of a later frame so a working set larger than the cache cannot thrash every frame.
     m->atlas_overflowed = true;
@@ -2758,8 +2995,25 @@ miss:;
     if (dedicated) {
         if (m->large_glyph_count == LARGE_GLYPH_CAP ||
             bytes > LARGE_GLYPH_BYTES - m->large_glyph_bytes) {
+            bool reclaimable = !was_large;
+            if (!reclaimable) {
+                // Schedule a reset for large glyphs only when a dedicated slot is stale from an
+                // earlier frame, so repeating one overfull frame cannot thrash.
+                for (uint32_t i = 0; i < m->large_glyph_count; i++) {
+                    if (m->large_glyph_last_frame[i] != m->glyph_frame_seq) {
+                        reclaimable = true;
+                        break;
+                    }
+                }
+            }
+            if (reclaimable) m->atlas_overflowed = true;
+            return glyph_fallback(m);
+        }
+        // Bound dedicated texture allocation failures to one attempt per frame so persistent OOM
+        // skips re-rasterizing later occurrences; the refund on !tex prevents budget-short spins.
+        if (m->dedicated_alloc_fail_frame == m->glyph_frame_seq) {
             if (!was_large) m->atlas_overflowed = true;
-            goto fallback;
+            return glyph_fallback(m);
         }
     }
     CGContextRef ctx = NULL;
@@ -2800,10 +3054,12 @@ miss:;
     uint64_t raster_t0 = m->glyph_budget_active ? now_ns(m) : 0uLL;
     CTFontDrawGlyphs(font, &glyph, &pos, 1, ctx);
     CGContextRestoreGState(ctx);
+    uint64_t raster_dt = 0uLL;
     if (m->glyph_budget_active) {
         uint64_t raster_t1 = now_ns(m);
         uint64_t dt = raster_t1 >= raster_t0 ? raster_t1 - raster_t0 : 0uLL;
-        m->glyph_raster_ns += dt ? dt : 1uLL;
+        raster_dt = dt ? dt : 1uLL;
+        m->glyph_raster_ns += raster_dt;
         m->glyph_raster_n++;
     }
 
@@ -2838,27 +3094,60 @@ miss:;
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:(NSUInteger)gw height:(NSUInteger)gh mipmapped:NO];
         td.usage = MTLTextureUsageShaderRead;
         td.storageMode = cpu_tex_storage_mode(m->device);
+#ifdef UI_METAL_TEST
+        m->test_large_glyph_alloc_attempts++;
+        id<MTLTexture> tex = m->test_fail_large_glyph_alloc
+            ? nil
+            : [m->device newTextureWithDescriptor:td];
+#else
         id<MTLTexture> tex = [m->device newTextureWithDescriptor:td];
-        if (!tex) goto fallback;
+#endif
+        if (!tex) {
+            m->dedicated_alloc_fail_frame = m->glyph_frame_seq;
+            if (!was_large) m->atlas_overflowed = true;
+            // Refund only this single bounded attempt so persistent dedicated-texture OOM cannot
+            // trip glyph_budget_short and spin an immediate redraw without forward progress.
+            if (m->glyph_budget_active) {
+                m->glyph_raster_ns -= raster_dt;
+                m->glyph_raster_n--;
+            }
+            goto fallback;
+        }
         [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)gw, (NSUInteger)gh) mipmapLevel:0 withBytes:src bytesPerRow:scratch_stride];
+        m->large_glyph_last_frame[m->large_glyph_count] = m->glyph_frame_seq;
         m->large_glyph_tex[m->large_glyph_count++] = tex;
         m->large_glyph_bytes += bytes;
         texture = (uint16_t)m->large_glyph_count | (is_color ? GLYPH_COLOR_BIT : 0u);
     } else {
-        // Stage into this frame's GPU-idle ring buffer and blit before the render pass so we
-        // never CPU-write atlas tiles while earlier command buffers are still sampling them.
-        uint32_t stage_off = 0u;
-        if (!glyph_stage_reserve(m, (uint16_t)gw, (uint16_t)gh, (uint32_t)bpp, &stage_off)) {
-            // Transient per-frame staging limit: skip caching GLYPH_FALLBACK so the next frame retries without wiping the atlas.
-            m->glyph_stage_short = true;
-            return glyph_fallback(m);
+        if (use_direct_atlas_upload(m)) {
+            // Shelf appends write only a never-yet-sampled slot separated by a 1 px zeroed gutter
+            // (glyph_fs and color_glyph_fs use nearest sampling and read at most 1 texel into the
+            // gutter during fractional motion), before [cb commit] of the frame that samples it.
+            id<MTLTexture> dst_tex = is_color ? m->color_atlas_tex : m->atlas_tex;
+            [dst_tex replaceRegion:MTLRegionMake2D(ax, ay, (NSUInteger)gw, (NSUInteger)gh)
+                       mipmapLevel:0
+                         withBytes:src
+                       bytesPerRow:scratch_stride];
+            m->frame_direct_upload = true;
+        } else {
+            // Stage into this frame's GPU-idle ring buffer and blit before the render pass.
+            uint32_t stage_off = 0u;
+            if (!glyph_stage_reserve(m, (uint16_t)gw, (uint16_t)gh, (uint32_t)bpp, &stage_off)) {
+                // Transient per-frame staging limit: skip caching GLYPH_FALLBACK so the next frame
+                // retries without wiping the atlas.
+                m->glyph_stage_short = true;
+                return glyph_fallback(m);
+            }
+            uint8_t *dst = m->glyph_stage_dst + stage_off;
+            for (int y = 0; y < gh; y++) {
+                memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * scratch_stride, row_bytes);
+            }
+            m->glyph_blits[m->glyph_blit_n++] = (GlyphBlit){
+                .x = ax, .y = ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
+                .off = stage_off, .color = is_color,
+            };
+            m->glyph_stage_used = stage_off + (uint32_t)bytes;
         }
-        uint8_t *dst = m->glyph_stage_dst + stage_off;
-        for (int y = 0; y < gh; y++) memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * scratch_stride, row_bytes);
-        m->glyph_blits[m->glyph_blit_n++] = (GlyphBlit){
-            .x = ax, .y = ay, .w = (uint16_t)gw, .h = (uint16_t)gh, .off = stage_off, .color = is_color,
-        };
-        m->glyph_stage_used = stage_off + (uint32_t)bytes;
         if (is_color) {
             m->color_shelf_x = next_sx;
             m->color_shelf_y = next_sy;
@@ -2885,9 +3174,9 @@ miss:;
     return &m->glyph_map[idx];
 
 fallback:
-    m->glyph_map[idx] = *glyph_fallback(m);
-    m->glyph_map[idx].key = key;
-    return &m->glyph_map[idx];
+    // Never cache GLYPH_FALLBACK under a requested glyph key: allocation, scratch, and pool
+    // failures must stay retryable instead of pinning a missing-glyph box until atlas reset.
+    return glyph_fallback(m);
 }
 
 static bool emit_glyph_inst(
@@ -3699,7 +3988,7 @@ static bool shape_runs_to_glyphs(
         if (__builtin_expect(m->trace.enabled, 0)) {
             if (want_overlay) m->trace.cur.ov_runs++; else m->trace.cur.base_runs++;
         }
-        float size_pt = (float)tr->size_milli / 16.0f;
+        float size_pt = (float)tr->size_milli / 64.0f;
         bool ok = true;
         bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
         if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
@@ -3720,7 +4009,7 @@ static bool shape_runs_to_glyphs(
                 // height) with no paragraph spacing. CoreText's natural line height rounds up,
                 // which would drop trailing lines from an N-line box.
                 CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
-                if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 16.0;
+                if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 64.0;
                 CGFloat line_mult = 1.0;
                 CGFloat para_space = 0.0;
                 CTParagraphStyleSetting psettings[4] = {
@@ -3880,26 +4169,9 @@ static bool icon_shelf_alloc(UiMetal *m, uint16_t w, uint16_t h, uint16_t *out_x
     return true;
 }
 
-_Static_assert(ICON_ATLAS_MAX_SIZE * 4u <= sizeof(((UiMetal *)0)->icon_raster_buf), "icon_raster_buf holds one full atlas row");
-
-static void clear_icon_atlas_rect(UiMetal *m, id<MTLTexture> tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (!tex || w == 0u || h == 0u) return;
-    const uint32_t row_bytes = w * 4u;
-    const uint32_t chunk_rows = (uint32_t)(sizeof(m->icon_raster_buf) / row_bytes);
-    if (chunk_rows == 0u) return;
-    memset(m->icon_raster_buf, 0, (size_t)chunk_rows * row_bytes);
-    for (uint32_t row = 0u; row < h; row += chunk_rows) {
-        uint32_t rows = (row + chunk_rows <= h) ? chunk_rows : (h - row);
-        [tex replaceRegion:MTLRegionMake2D(x, y + row, w, rows)
-               mipmapLevel:0
-                 withBytes:m->icon_raster_buf
-               bytesPerRow:row_bytes];
-    }
-}
-
 static void clear_icon_atlas(UiMetal *m) {
     if (!m->icon_atlas_tex || m->icon_atlas_size == 0u) return;
-    clear_icon_atlas_rect(m, m->icon_atlas_tex, 0u, 0u, m->icon_atlas_size, m->icon_atlas_size);
+    clear_atlas_rect(m, m->icon_atlas_tex, 0u, 0u, m->icon_atlas_size, m->icon_atlas_size, 4u);
 }
 
 static id<MTLTexture> alloc_icon_atlas_texture(UiMetal *m, uint32_t size) {
@@ -3909,12 +4181,14 @@ static id<MTLTexture> alloc_icon_atlas_texture(UiMetal *m, uint32_t size) {
                                                                                mipmapped:NO];
     iad.usage = MTLTextureUsageShaderRead;
     iad.storageMode = cpu_tex_storage_mode(m->device);
+    if (use_direct_atlas_upload(m)) iad.allowGPUOptimizedContents = NO;
     return [m->device newTextureWithDescriptor:iad];
 }
 
-// Doubles the icon atlas from 1024 to 2048 without stalling in-flight frames. The caller must have
-// already copied any pending icon bytes out of m->icon_raster_buf (cleared below). Existing texels
-// are blitted from icon_atlas_prev into the top-left quadrant before this frame's icon uploads.
+// Doubles the icon atlas from 1024 to 2048 without stalling in-flight frames (command buffers
+// retain the old texture). The caller must have copied any pending icon bytes out of
+// m->icon_raster_buf (reused below as scratch). Unified memory copies the top-left quadrant on
+// the CPU (the old Shared texture is strictly CPU-written); non-unified GPUs blit icon_atlas_prev.
 static bool grow_icon_atlas(UiMetal *m) {
     if (!m || !m->device || !m->icon_atlas_tex || m->icon_atlas_prev) return false;
     uint32_t old_size = m->icon_atlas_size;
@@ -3923,9 +4197,27 @@ static bool grow_icon_atlas(UiMetal *m) {
     if (new_size > ICON_ATLAS_MAX_SIZE) new_size = ICON_ATLAS_MAX_SIZE;
     id<MTLTexture> next = alloc_icon_atlas_texture(m, new_size);
     if (!next) return false;
-    clear_icon_atlas_rect(m, next, old_size, 0u, new_size - old_size, old_size);
-    clear_icon_atlas_rect(m, next, 0u, old_size, new_size, new_size - old_size);
-    m->icon_atlas_prev = m->icon_atlas_tex;
+    clear_atlas_rect(m, next, old_size, 0u, new_size - old_size, old_size, 4u);
+    clear_atlas_rect(m, next, 0u, old_size, new_size, new_size - old_size, 4u);
+    if (use_direct_atlas_upload(m)) {
+        const size_t row_bytes = (size_t)old_size * 4u;
+        const uint32_t chunk_rows = (uint32_t)(sizeof(m->icon_raster_buf) / row_bytes);
+        if (chunk_rows == 0u) return false;
+        for (uint32_t row = 0u; row < old_size; row += chunk_rows) {
+            uint32_t rows = (old_size - row >= chunk_rows) ? chunk_rows : (old_size - row);
+            MTLRegion r = MTLRegionMake2D(0u, row, old_size, rows);
+            [m->icon_atlas_tex getBytes:m->icon_raster_buf bytesPerRow:row_bytes
+                             fromRegion:r mipmapLevel:0];
+            [next replaceRegion:r mipmapLevel:0
+                      withBytes:m->icon_raster_buf bytesPerRow:row_bytes];
+        }
+        // Invalidate deferred replay now so a later drop of this frame cannot replay
+        // old_size-normalized icon UVs against the swapped new_size texture.
+        m->last_frame.valid = false;
+        atomic_store(&m->offscreen_fresh, false);
+    } else {
+        m->icon_atlas_prev = m->icon_atlas_tex;
+    }
     m->icon_atlas_tex = next;
     m->icon_atlas_size = new_size;
     return true;
@@ -4070,7 +4362,9 @@ static void icon_clear_inflight_locked(UiMetal *m, uint64_t key) {
 // Room in this frame's staging budget for one w x h icon (no allocation; safe under icon_mu).
 static bool icon_stage_fits(UiMetal *m, uint16_t w, uint16_t h) {
     size_t bytes = (size_t)w * (size_t)h * 4u;
-    bool fits = m->icon_atlas_tex != nil && m->icon_upload_n < ICON_UPLOAD_CAP &&
+    bool fits = m->icon_atlas_tex != nil &&
+                m->icon_frame_uploads < ICON_UPLOAD_CAP &&
+                m->icon_upload_n < ICON_UPLOAD_CAP &&
                 bytes <= ICON_STAGE_MAX_BYTES &&
                 (size_t)m->icon_stage_used <= ICON_STAGE_MAX_BYTES - bytes;
     if (!fits) m->icon_stage_short = true;
@@ -4105,11 +4399,54 @@ static bool icon_stage_reserve(UiMetal *m, uint16_t w, uint16_t h) {
     return true;
 }
 
-// Places a w x h BGRA icon on the atlas shelf and stages its texels for this frame's blit.
-static bool icon_upload(UiMetal *m, uint16_t w, uint16_t h, const uint8_t *bgra, uint16_t *ax, uint16_t *ay) {
-    if (!icon_stage_reserve(m, w, h)) return false;
-    // Copy out before shelf growth because clear_icon_atlas_rect reuses m->icon_raster_buf as scratch.
+// Places a w x h BGRA icon on the atlas shelf (4 px zeroed gutter) and either writes it directly
+// on unified memory or stages its texels for this frame's blit on non-unified GPUs.
+static bool icon_upload(UiMetal *m, uint16_t w, uint16_t h, const uint8_t *bgra,
+                        uint16_t *ax, uint16_t *ay) {
+    if (w == 0u || h == 0u || !bgra) return false;
     size_t bytes = (size_t)w * (size_t)h * 4u;
+    if (use_direct_atlas_upload(m)) {
+        if (!icon_stage_fits(m, w, h)) return false;
+        const uint8_t *src = bgra;
+        uint8_t *saved = NULL;
+        if (!icon_shelf_alloc(m, w, h, ax, ay)) {
+            if (m->icon_atlas_size >= ICON_ATLAS_MAX_SIZE) {
+                atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
+                return false;
+            }
+            // grow_icon_atlas reuses m->icon_raster_buf as clear and copy scratch.
+            uintptr_t bp = (uintptr_t)bgra;
+            uintptr_t rb = (uintptr_t)m->icon_raster_buf;
+            if (bp >= rb && bp - rb < sizeof(m->icon_raster_buf)) {
+                saved = malloc(bytes);
+                if (!saved) {
+                    m->icon_stage_short = true;
+                    return false;
+                }
+                memcpy(saved, bgra, bytes);
+                src = saved;
+            }
+            if (!grow_icon_atlas(m) || !icon_shelf_alloc(m, w, h, ax, ay)) {
+                free(saved);
+                atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
+                return false;
+            }
+        }
+        [m->icon_atlas_tex replaceRegion:MTLRegionMake2D(*ax, *ay, w, h)
+                            mipmapLevel:0
+                              withBytes:src
+                            bytesPerRow:(NSUInteger)w * 4u];
+        free(saved);
+        m->icon_stage_used += (uint32_t)bytes;
+        m->icon_frame_uploads++;
+        m->frame_direct_upload = true;
+#ifdef UI_METAL_TEST
+        m->test_icon_uploads++;
+#endif
+        return true;
+    }
+    if (!icon_stage_reserve(m, w, h)) return false;
+    // Copy out before shelf growth because clear_atlas_rect reuses m->icon_raster_buf as scratch.
     memcpy(m->icon_stage_dst + m->icon_stage_used, bgra, bytes);
     if (!icon_shelf_alloc(m, w, h, ax, ay) && (!grow_icon_atlas(m) || !icon_shelf_alloc(m, w, h, ax, ay))) {
         atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
@@ -4117,6 +4454,10 @@ static bool icon_upload(UiMetal *m, uint16_t w, uint16_t h, const uint8_t *bgra,
     }
     m->icon_uploads[m->icon_upload_n++] = (__typeof__(m->icon_uploads[0])){ *ax, *ay, w, h, m->icon_stage_used };
     m->icon_stage_used += (uint32_t)bytes;
+    m->icon_frame_uploads++;
+#ifdef UI_METAL_TEST
+    m->test_icon_uploads++;
+#endif
     return true;
 }
 
@@ -4302,7 +4643,7 @@ static bool raster_emoji_bgra(NSString *str, uint16_t pw, uint16_t ph, uint8_t *
     if (!str || str.length == 0) return false;
     size_t bpr = (size_t)pw * 4u;
     memset(dst, 0, bpr * (size_t)ph);
-    CGFloat pt = (CGFloat)ph * 0.75;
+    CGFloat pt = (CGFloat)ph * 0.92;
     CTFontRef ef = CTFontCreateWithName(CFSTR("AppleColorEmoji"), pt, NULL);
     if (!ef) ef = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt, NULL);
     if (!ef) return false;
@@ -4430,7 +4771,7 @@ static const AtlasEntry *lookup_or_raster_icon(
 #if TARGET_OS_IOS
         UIImageSymbolWeight weights[] = { UIImageSymbolWeightRegular, UIImageSymbolWeightMedium,
                                          UIImageSymbolWeightSemibold, UIImageSymbolWeightBold };
-        CGFloat pt = size_milli ? (CGFloat)size_milli / 16.0 : ph / m->scale * 0.82;
+        CGFloat pt = size_milli ? (CGFloat)size_milli / 64.0 : ph / m->scale * 0.82;
         UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:pt
             weight:weights[MIN(weight & 7u, 3u)]];
         if (weight & UI_ICON_MULTICOLOR) {
@@ -4444,7 +4785,7 @@ static const AtlasEntry *lookup_or_raster_icon(
             if (!base) return NULL;
             bool multicolor = (weight & UI_ICON_MULTICOLOR) != 0u;
             uint8_t bw = weight & 7u;
-            CGFloat pt = size_milli > 0u ? ((CGFloat)size_milli / 16.0) : ((CGFloat)ph / (CGFloat)m->scale * 0.82);
+            CGFloat pt = size_milli > 0u ? ((CGFloat)size_milli / 64.0) : ((CGFloat)ph / (CGFloat)m->scale * 0.82);
             NSFontWeight nw = bw == 1u ? NSFontWeightMedium : (bw == 2u ? NSFontWeightSemibold : (bw >= 3u ? NSFontWeightBold : NSFontWeightRegular));
             NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:pt weight:nw];
             if (multicolor) {
@@ -5319,6 +5660,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
 
     m->device = ui_default_device();
     if (!m->device) { ui_metal_destroy(m); return NULL; }
+    m->direct_atlas_supported = device_supports_direct_atlas(m->device);
     m->queue = [m->device newCommandQueue];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
     if (!m->queue || !m->inflight) {
@@ -5730,16 +6072,16 @@ static bool encode_frame_passes(
     }
     pthread_mutex_unlock(&m->post_pass_mu);
 #if !TARGET_OS_IOS
-    if (target_tex == m->offscreen_tex && !m->device.hasUnifiedMemory) {
-        id<MTLBlitCommandEncoder> sblit = [cb blitCommandEncoder];
-        if (sblit) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (target_tex == m->offscreen_tex && target_tex.storageMode == MTLStorageModeManaged) {
+        id<MTLBlitCommandEncoder> sblit = [cb blitCommandEncoder];
+        if (sblit) {
             [sblit synchronizeResource:target_tex];
-#pragma clang diagnostic pop
             [sblit endEncoding];
         }
     }
+#pragma clang diagnostic pop
 #endif
     return true;
 }
@@ -5780,6 +6122,8 @@ static inline uint64_t metal_frame_wait_ns(const UiMetal *m) {
 // A dropped onscreen frame can leave glyphs or icons staged that the next frame must rebuild;
 // keep one retry wake armed (with bounded backoff) instead of stranding the window blank.
 static void finish_onscreen_drop(UiMetal *m, bool use_offscreen) {
+    bool had_direct_upload = m->frame_direct_upload;
+    m->frame_direct_upload = false;
     m->glyph_budget_active = false;
     if (use_offscreen || !m->icon_mu_init) return;
     bool need_reset = atomic_load_explicit(&m->atlas_reset_bits, memory_order_acquire) != 0u ||
@@ -5791,8 +6135,9 @@ static void finish_onscreen_drop(UiMetal *m, bool use_offscreen) {
         if (m->ready_icons[i].urgent) { has_urgent_ready = true; break; }
     }
     pthread_mutex_unlock(&m->icon_mu);
-    bool has_immediate = m->immediate_wake_needed || need_reset || has_urgent_ready ||
-                         m->icon_stage_short || m->glyph_stage_short || m->glyph_budget_short;
+    bool has_immediate = m->immediate_wake_needed || had_direct_upload || need_reset ||
+                         has_urgent_ready || m->icon_stage_short || m->glyph_stage_short ||
+                         m->glyph_budget_short;
     uint64_t rem_ns = m->atlas_overflowed ? atlas_reset_remaining_ns(m) : 0uLL;
     if (m->atlas_overflowed && rem_ns == 0uLL) has_immediate = true;
     if (has_immediate) {
@@ -5964,6 +6309,7 @@ static void reset_icon_atlas_idle(UiMetal *m) {
     m->icon_shelf_x = 2; m->icon_shelf_y = 2; m->icon_shelf_h = 0;
     clear_icon_atlas(m);
     m->icon_upload_n = 0;
+    m->icon_frame_uploads = 0;
     m->icon_stage_used = 0;
     if (m->icon_mu_init) {
         pthread_mutex_lock(&m->icon_mu);
@@ -6010,6 +6356,7 @@ uint64_t ui_metal_render_frame(
         bool use_offscreen = m->headless || offscreen_only;
         m->frame_offscreen = use_offscreen;
         m->frame_atlas_reset = false;
+        m->frame_direct_upload = false;
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
         uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
@@ -6023,6 +6370,7 @@ uint64_t ui_metal_render_frame(
         // Icons or glyphs staged by a frame that never committed name unwritten atlas texels: start over.
         if (m->icon_upload_n > 0 || m->icon_atlas_prev) atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
         if (m->glyph_blit_n > 0) atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
+        if (++m->glyph_frame_seq == 0uLL) m->glyph_frame_seq = 1uLL;
         if (m->atlas_overflowed && atlas_reset_ready(m)) {
             m->atlas_overflowed = false;
             atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OVERFLOW, memory_order_release);
@@ -6058,8 +6406,21 @@ uint64_t ui_metal_render_frame(
                 memset(m->glyph_map, 0, sizeof(m->glyph_map));
                 m->shelf_x = 1; m->shelf_y = 1; m->shelf_h = 0;
                 m->color_shelf_x = 1; m->color_shelf_y = 1; m->color_shelf_h = 0;
-                if (m->atlas_tex) m->atlas_needs_clear = true;
-                if (m->color_atlas_tex) m->color_atlas_needs_clear = true;
+                if (use_direct_atlas_upload(m)) {
+                    // All RING_COUNT permits were drained above; zero now before direct uploads.
+                    if (m->atlas_tex) {
+                        clear_atlas_rect(m, m->atlas_tex, 0u, 0u, ATLAS_SIZE, ATLAS_SIZE, 1u);
+                        m->atlas_needs_clear = false;
+                    }
+                    if (m->color_atlas_tex) {
+                        clear_atlas_rect(m, m->color_atlas_tex, 0u, 0u,
+                                         COLOR_ATLAS_SIZE, COLOR_ATLAS_SIZE, 4u);
+                        m->color_atlas_needs_clear = false;
+                    }
+                } else {
+                    if (m->atlas_tex) m->atlas_needs_clear = true;
+                    if (m->color_atlas_tex) m->color_atlas_needs_clear = true;
+                }
                 clear_font_ids(m);
                 txb_frame_cache_clear(m);
                 m->glyph_blit_n = 0;
@@ -6121,6 +6482,7 @@ uint64_t ui_metal_render_frame(
         m->icon_stage_dst = (m->icon_atlas_tex && m->icon_stage[ri]) ? (uint8_t *)m->icon_stage[ri].contents : NULL;
         m->icon_stage_used = 0;
         m->icon_upload_n = 0;
+        m->icon_frame_uploads = 0;
         m->icon_stage_short = false;
         m->urgent_ready_promoted = false;
         m->glyph_stage_dst = m->glyph_stage[ri] ? (uint8_t *)m->glyph_stage[ri].contents : NULL;
@@ -6514,6 +6876,9 @@ uint64_t ui_metal_render_frame(
             color_atlas_cleared = true;
         }
         if (m->icon_atlas_prev || m->icon_upload_n > 0 || m->glyph_blit_n > 0) {
+#ifdef UI_METAL_TEST
+            m->test_atlas_blit_encoders++;
+#endif
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (!blit) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
@@ -6658,6 +7023,7 @@ uint64_t ui_metal_render_frame(
         m->icon_atlas_prev = nil;
         m->icon_upload_n = 0;
         m->glyph_blit_n = 0;
+        m->frame_direct_upload = false;
         m->last_frame = lf;
 
         // The permit this frame took comes back exactly when the GPU finishes the command buffer.
